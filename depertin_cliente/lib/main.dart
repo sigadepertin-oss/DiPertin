@@ -1,11 +1,13 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:ui' show PlatformDispatcher;
 
 import 'package:audioplayers/audioplayers.dart';
 import 'package:depertin_cliente/screens/cliente/chat_suporte_screen.dart';
 import 'package:depertin_cliente/screens/cliente/orders_screen.dart';
 import 'package:depertin_cliente/screens/entregador/entregador_form_screen.dart';
 import 'package:depertin_cliente/screens/lojista/lojista_form_screen.dart';
+import 'package:depertin_cliente/screens/lojista/lojista_painel_roteador.dart';
 import 'package:depertin_cliente/screens/lojista/lojista_pedidos_screen.dart';
 import 'package:depertin_cliente/services/fcm_notification_eventos.dart';
 import 'package:depertin_cliente/services/fcm_rota.dart';
@@ -28,13 +30,16 @@ import 'firebase_options.dart';
 import 'providers/cart_provider.dart';
 import 'services/connectivity_service.dart';
 import 'services/location_service.dart';
+import 'services/pos_login_onboarding_gate.dart';
 import 'services/permissoes_app_service.dart';
 import 'services/notificacoes_prefs.dart';
 import 'services/app_atualizacao_obrigatoria_service.dart';
 import 'services/android_nav_intent.dart';
+import 'services/entregador_oferta_global_listener.dart';
 import 'services/corrida_chamada_entregador_audio.dart';
 import 'services/corrida_foreground_notificacao.dart';
 import 'services/notificacoes_historico_service.dart';
+import 'services/audit_log_app_service.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'screens/guards/app_guard.dart';
 import 'screens/cliente/vitrine_screen.dart';
@@ -125,6 +130,12 @@ void main() async {
 
   FirebaseMessaging.onBackgroundMessage(_firebaseMessagingBackgroundHandler);
 
+  // Listener GLOBAL de ofertas para entregador — independe da tela atual.
+  // Sem isto, se o entregador estivesse em qualquer rota diferente do
+  // dashboard (configurações/histórico/veículos/chat), a oferta só
+  // apareceria via push FCM, que é frágil em foreground + Doze + OEMs.
+  EntregadorOfertaGlobalListener.instance.iniciar();
+
   const AndroidInitializationSettings initializationSettingsAndroid =
       AndroidInitializationSettings('@drawable/ic_stat_notify');
   const DarwinInitializationSettings initializationSettingsDarwin =
@@ -145,7 +156,7 @@ void main() async {
       if (p == null || p.isEmpty) return;
       try {
         final map = jsonDecode(p) as Map<String, dynamic>;
-        navigatorKey.currentState?.pushNamed(rotaPorPayloadFcm(map));
+        navegarPorPayloadFcm(data: Map<String, dynamic>.from(map));
       } catch (_) {}
     },
   );
@@ -184,6 +195,25 @@ void main() async {
       sound: RawResourceAndroidNotificationSound('pedido'),
     ),
   );
+
+  FlutterError.onError = (details) {
+    FlutterError.presentError(details);
+    unawaited(
+      AuditLogAppService.instancia.registrarErroCapturado(
+        details.exceptionAsString(),
+        details.stack?.toString(),
+      ),
+    );
+  };
+  PlatformDispatcher.instance.onError = (error, stack) {
+    unawaited(
+      AuditLogAppService.instancia.registrarErroCapturado(
+        error.toString(),
+        stack.toString(),
+      ),
+    );
+    return true;
+  };
 
   runApp(
     MultiProvider(
@@ -265,6 +295,10 @@ class _DiPertinAppState extends State<DiPertinApp> with WidgetsBindingObserver {
         '/suporte': (context) => const ChatSuporteScreen(),
         // Rotas abertas a partir do push de "conta aprovada/recusada".
         '/lojista-cadastro': (context) => const LojistaFormScreen(),
+        // Deep-link da notificação "Conta aprovada": decide no runtime
+        // se abre o painel operacional ou leva o lojista de volta ao
+        // formulário/aviso de bloqueio conforme o documento do usuário.
+        '/lojista-painel': (context) => const LojistaPainelRoteador(),
         '/entregador-cadastro': (context) => const EntregadorFormScreen(),
       },
     );
@@ -386,9 +420,10 @@ class _SplashScreenState extends State<SplashScreen> {
       await _aplicarDelayMinimoSplash(splashInicio);
       if (!mounted) return;
 
-      Navigator.pushReplacementNamed(
-        context,
-        rotaPorPayloadFcm(initialMessage.data),
+      navegarPorPayloadFcm(
+        navigator: Navigator.of(context),
+        pushReplacement: true,
+        data: Map<String, dynamic>.from(initialMessage.data),
       );
       return;
     }
@@ -462,7 +497,9 @@ class _SplashScreenState extends State<SplashScreen> {
     FirebaseMessaging.onMessageOpenedApp.listen((RemoteMessage message) {
       debugPrint('[FCM] onMessageOpenedApp — ${message.data}');
       unawaited(pararSomCorridaForeground());
-      navigatorKey.currentState?.pushNamed(rotaPorPayloadFcm(message.data));
+      navegarPorPayloadFcm(
+        data: Map<String, dynamic>.from(message.data),
+      );
       // Histórico (paralelo — push aberto pelo usuário).
       unawaited(NotificacoesHistoricoService.salvarDePush(
         message,
@@ -604,6 +641,8 @@ class _SplashScreenState extends State<SplashScreen> {
     final isNovoPedidoLoja =
         tipo == FcmNotificationEventos.tipoNovoPedido ||
         typeRaw == FcmNotificationEventos.typeNovoPedido;
+    final isEncomendaLoja =
+        tipo.toLowerCase().startsWith('encomenda_loja_');
 
     final bool isAndroid =
         !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
@@ -648,7 +687,7 @@ class _SplashScreenState extends State<SplashScreen> {
         playSound: true,
         fullScreenIntent: true,
       );
-    } else if (isAndroid && isNovoPedidoLoja) {
+    } else if (isAndroid && (isNovoPedidoLoja || isEncomendaLoja)) {
       androidDetails = AndroidNotificationDetails(
         'loja_novo_pedido',
         'Novos pedidos na loja',
@@ -724,7 +763,7 @@ class _SplashScreenState extends State<SplashScreen> {
       debugPrint('[FCM] ERRO ao exibir notificação local: $e');
     }
 
-    if (isNovoPedidoLoja) {
+    if (isNovoPedidoLoja || isEncomendaLoja) {
       try {
         await _audioNovoPedidoLoja.stop();
         await _audioNovoPedidoLoja.play(AssetSource('sond/pedido.mp3'));
@@ -921,6 +960,9 @@ class MainNavigator extends StatefulWidget {
 class _MainNavigatorState extends State<MainNavigator> {
   late int _selectedIndex;
   bool _onboardingEnderecoProcessado = false;
+  /// Evita duas execuções em paralelo (p.ex. [initState] e [authStateChanges]
+  /// a agendarem a mesma rotina) e, com isso, o segundo [showDialog] duplicado.
+  bool _onboardingEnderecoEmExecucao = false;
   bool _comunicadosExibidos = false;
   String? _ultimoUidOnboarding;
   StreamSubscription<User?>? _authSub;
@@ -937,6 +979,9 @@ class _MainNavigatorState extends State<MainNavigator> {
     _selectedIndex =
         (t != null && t >= 0 && t < _telas.length) ? t : 1;
     _ultimoUidOnboarding = FirebaseAuth.instance.currentUser?.uid;
+    PosLoginOnboardingGate.definirAvaliadorOnboardingEndereco(
+      () => unawaited(_executarOnboardingEnderecoPrimeiroAcesso()),
+    );
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _executarOnboardingEnderecoPrimeiroAcesso().then((_) {
         _exibirComunicadosNaoLidos();
@@ -967,29 +1012,61 @@ class _MainNavigatorState extends State<MainNavigator> {
 
   @override
   void dispose() {
+    PosLoginOnboardingGate.definirAvaliadorOnboardingEndereco(null);
     _authSub?.cancel();
     super.dispose();
   }
 
   Future<void> _executarOnboardingEnderecoPrimeiroAcesso() async {
     if (_onboardingEnderecoProcessado || !mounted) return;
-    _onboardingEnderecoProcessado = true;
-
+    if (PosLoginOnboardingGate.suprimirAvaliacaoEndereco) return;
+    if (_onboardingEnderecoEmExecucao) return;
+    _onboardingEnderecoEmExecucao = true;
+    try {
     final user = FirebaseAuth.instance.currentUser;
     if (user == null) return;
 
     final userRef = FirebaseFirestore.instance.collection('users').doc(user.uid);
-    final userSnap = await userRef.get();
-    if (!userSnap.exists || !mounted) return;
+    // Pode haver corrida: o [MaterialApp] abre a home no mesmo instante em que
+    // o [LoginScreen] acabou de gravar `users/{uid}`. A primeira leitura às
+    // vezes ainda vê o doc inexistente; se marcássemos "já processado" logo
+    // no início, o diálogo nunca mais rodava. Por isso, várias tentativas curtas
+    // antes de desistir.
+    DocumentSnapshot? userSnap;
+    for (var t = 0; t < 8; t++) {
+      if (!mounted) return;
+      userSnap = await userRef.get();
+      if (userSnap.exists) break;
+      if (t < 7) {
+        await Future<void>.delayed(const Duration(milliseconds: 400));
+      }
+    }
+    if (userSnap == null || !userSnap.exists) {
+      if (kDebugMode) {
+        debugPrint(
+          '[onboarding_endereco] users/${user.uid} inexistente após espera; '
+          'não exibe o diálogo. Verifique criação do doc no Firestore.',
+        );
+      }
+      return;
+    }
+    if (!mounted) return;
 
-    final dados = userSnap.data() ?? <String, dynamic>{};
+    final dados = (userSnap.data() as Map<String, dynamic>?) ??
+        <String, dynamic>{};
     final role = (dados['role'] ?? dados['tipoUsuario'] ?? '')
         .toString()
         .toLowerCase();
-    if (role != 'cliente') return;
+    if (role != 'cliente') {
+      _onboardingEnderecoProcessado = true;
+      return;
+    }
 
     final onboardingPendente = dados['onboarding_endereco_pendente'] == true;
-    if (!onboardingPendente) return;
+    if (!onboardingPendente) {
+      _onboardingEnderecoProcessado = true;
+      return;
+    }
 
     final ep = dados['endereco_entrega_padrao'];
     final temEnderecoPadrao = ep is Map &&
@@ -1002,10 +1079,12 @@ class _MainNavigatorState extends State<MainNavigator> {
         'onboarding_endereco_pendente': false,
         'onboarding_endereco_concluido_em': FieldValue.serverTimestamp(),
       }, SetOptions(merge: true));
+      _onboardingEnderecoProcessado = true;
       return;
     }
 
     if (!mounted) return;
+    _onboardingEnderecoProcessado = true;
     final deveCadastrar = await showDialog<bool>(
       context: context,
       barrierDismissible: false,
@@ -1073,6 +1152,9 @@ class _MainNavigatorState extends State<MainNavigator> {
           'onboarding_endereco_concluido_em': FieldValue.serverTimestamp(),
         }, SetOptions(merge: true));
       }
+    }
+    } finally {
+      _onboardingEnderecoEmExecucao = false;
     }
   }
 

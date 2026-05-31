@@ -9,14 +9,18 @@ import 'package:flutter/material.dart';
 
 import 'package:depertin_cliente/constants/pedido_status.dart';
 import 'package:depertin_cliente/constants/lojista_motivo_recusa.dart';
+import 'package:depertin_cliente/constants/tipos_entrega.dart';
+import 'package:depertin_cliente/screens/lojista/configuracoes/tipos_entrega_loja_screen.dart';
 import 'package:depertin_cliente/services/conta_bloqueio_lojista_service.dart';
 import 'package:depertin_cliente/utils/lojista_acesso_app.dart';
+import 'package:depertin_cliente/utils/lojista_contagem_novos.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:intl/intl.dart';
 import 'package:depertin_cliente/screens/lojista/lojista_avaliacoes_screen.dart';
 import 'lojista_pedidos_screen.dart';
 import 'lojista_produtos_screen.dart';
 import 'lojista_config_screen.dart';
+import 'lojista_encomendas_screen.dart';
 
 const Color diPertinLaranja = Color(0xFFFF8F00);
 const Color diPertinRoxo = Color(0xFF6A1B9A);
@@ -56,9 +60,9 @@ class _LojistaDashboardScreenState extends State<LojistaDashboardScreen> {
 
     final String nomeAtual = dados['nome']?.toString() ?? 'Minha Loja';
     try {
-      await FirebaseFirestore.instance.collection('users').doc(_authUid).update({
-        'loja_nome': nomeAtual,
-      });
+      await FirebaseFirestore.instance.collection('users').doc(_authUid).update(
+        {'loja_nome': nomeAtual},
+      );
       _migracaoRealizada = true;
       if (kDebugMode) {
         debugPrint('Zelador: nome migrado para loja_nome.');
@@ -84,9 +88,7 @@ class _LojistaDashboardScreenState extends State<LojistaDashboardScreen> {
     if (permission == LocationPermission.deniedForever) return;
 
     final Position position = await Geolocator.getCurrentPosition(
-      locationSettings: const LocationSettings(
-        accuracy: LocationAccuracy.high,
-      ),
+      locationSettings: const LocationSettings(accuracy: LocationAccuracy.high),
     );
 
     await FirebaseFirestore.instance.collection('users').doc(_authUid).update({
@@ -230,9 +232,7 @@ class _LojistaDashboardScreenState extends State<LojistaDashboardScreen> {
     final bool? confirmar = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(18),
-        ),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
         title: Row(
           children: [
             Container(
@@ -318,27 +318,34 @@ class _LojistaDashboardScreenState extends State<LojistaDashboardScreen> {
       return _construirRecusaComBloqueio(dados, bloqueioAte);
     }
 
-    if (ContaBloqueioLojistaService.lojaRecusadaSomenteCorrecaoCadastro(dados)) {
+    if (ContaBloqueioLojistaService.lojaRecusadaSomenteCorrecaoCadastro(
+      dados,
+    )) {
       return Center(
         child: Padding(
           padding: const EdgeInsets.all(30),
           child: Column(
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
-              Icon(Icons.edit_note_rounded, size: 80, color: Colors.red.shade700),
+              Icon(
+                Icons.edit_note_rounded,
+                size: 80,
+                color: Colors.red.shade700,
+              ),
               const SizedBox(height: 20),
               const Text(
                 'Cadastro precisa de ajustes',
-                style: TextStyle(
-                  fontSize: 22,
-                  fontWeight: FontWeight.bold,
-                ),
+                style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold),
               ),
               const SizedBox(height: 10),
               Text(
                 'Abra o perfil e use «Corrigir cadastro da loja» para enviar os documentos novamente.',
                 textAlign: TextAlign.center,
-                style: TextStyle(color: Colors.grey.shade700, fontSize: 16, height: 1.4),
+                style: TextStyle(
+                  color: Colors.grey.shade700,
+                  fontSize: 16,
+                  height: 1.4,
+                ),
               ),
             ],
           ),
@@ -357,10 +364,7 @@ class _LojistaDashboardScreenState extends State<LojistaDashboardScreen> {
               const SizedBox(height: 20),
               const Text(
                 'Aprovação pendente',
-                style: TextStyle(
-                  fontSize: 24,
-                  fontWeight: FontWeight.bold,
-                ),
+                style: TextStyle(fontSize: 24, fontWeight: FontWeight.bold),
               ),
               const SizedBox(height: 10),
               const Text(
@@ -381,9 +385,7 @@ class _LojistaDashboardScreenState extends State<LojistaDashboardScreen> {
     return CustomScrollView(
       physics: const BouncingScrollPhysics(),
       slivers: [
-        SliverToBoxAdapter(
-          child: _heroHeader(nomeParaExibir, lojaAberta),
-        ),
+        SliverToBoxAdapter(child: _heroHeader(nomeParaExibir, lojaAberta)),
         SliverPadding(
           padding: const EdgeInsets.fromLTRB(20, 20, 20, 28),
           sliver: SliverToBoxAdapter(
@@ -392,44 +394,78 @@ class _LojistaDashboardScreenState extends State<LojistaDashboardScreen> {
                   .collection('pedidos')
                   .where('loja_id', isEqualTo: _uidLoja)
                   .snapshots(),
-              builder: (context, snapshot) {
-                final carregando =
-                    snapshot.connectionState == ConnectionState.waiting &&
-                        !snapshot.hasData;
+              builder: (context, snapshotPedidos) {
+                final carregandoPedidos =
+                    snapshotPedidos.connectionState ==
+                        ConnectionState.waiting &&
+                    !snapshotPedidos.hasData;
 
-                int novos = 0;
+                final pedidosDocs = snapshotPedidos.data?.docs ?? [];
+                int novosPedidos = 0;
                 int andamento = 0;
-                if (!carregando) {
-                  final docs = snapshot.data?.docs ?? [];
-                  for (final doc in docs) {
-                    final m = doc.data() as Map<String, dynamic>;
-                    final s = m['status'] ?? 'pendente';
-                    if (s == 'pendente') {
-                      novos++;
-                    } else if (_statusAndamento.contains(s)) {
-                      andamento++;
-                    }
+                if (!carregandoPedidos) {
+                  novosPedidos = LojistaContagemNovos.contarPedidosNovos(
+                    pedidosDocs,
+                  );
+                  for (final doc in pedidosDocs) {
+                    final s = ((doc.data() as Map)['status'] ?? 'pendente')
+                        .toString();
+                    if (_statusAndamento.contains(s)) andamento++;
                   }
                 }
 
-                return Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    _linhaKpis(
-                      novos: carregando ? null : novos,
-                      andamento: carregando ? null : andamento,
-                    ),
-                    const SizedBox(height: 28),
-                    _tituloSecao('GESTÃO', 'O que você deseja gerenciar?'),
-                    const SizedBox(height: 16),
-                    ..._menusLojistaPorNivel(
-                      dados,
-                      badgeNovos: !carregando && novos > 0 ? novos : null,
-                    ),
-                    const SizedBox(height: 24),
-                    _bannerPainelWeb(),
-                    const SizedBox(height: 12),
-                  ],
+                return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
+                  stream: FirebaseFirestore.instance
+                      .collection('encomendas')
+                      .where('loja_id', isEqualTo: _uidLoja)
+                      .snapshots(),
+                  builder: (context, snapshotEncomendas) {
+                    final carregandoEncomendas =
+                        snapshotEncomendas.connectionState ==
+                            ConnectionState.waiting &&
+                        !snapshotEncomendas.hasData;
+                    final carregando = carregandoPedidos || carregandoEncomendas;
+
+                    final encomendaDocs = snapshotEncomendas.data?.docs ?? [];
+                    final novosEncomendas =
+                        LojistaContagemNovos.contarEncomendasNovas(
+                          encomendaDocs,
+                        );
+                    final novosTotal = novosPedidos + novosEncomendas;
+
+                    final _AlertaIncompat? alertaIncompat =
+                        _AlertaIncompat.deDados(dados);
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        if (TiposEntrega.lerDeDoc(dados).isEmpty)
+                          _alertaTiposEntregaPendente()
+                        else if (alertaIncompat != null && alertaIncompat.ativo)
+                          _alertaTiposEntregaIncompat(alertaIncompat),
+                        _linhaKpis(
+                          novos: carregando ? null : novosTotal,
+                          andamento: carregandoPedidos ? null : andamento,
+                        ),
+                        const SizedBox(height: 28),
+                        _tituloSecao('GESTÃO', 'O que você deseja gerenciar?'),
+                        const SizedBox(height: 16),
+                        Column(
+                          children: _menusLojistaPorNivel(
+                            dados,
+                            badgeNovos: !carregandoPedidos && novosPedidos > 0
+                                ? novosPedidos
+                                : null,
+                            badgeEncomendas: novosEncomendas > 0
+                                ? novosEncomendas
+                                : null,
+                          ),
+                        ),
+                        const SizedBox(height: 24),
+                        _bannerPainelWeb(),
+                        const SizedBox(height: 12),
+                      ],
+                    );
+                  },
                 );
               },
             ),
@@ -519,12 +555,286 @@ class _LojistaDashboardScreenState extends State<LojistaDashboardScreen> {
         height: size,
         decoration: BoxDecoration(
           shape: BoxShape.circle,
-          gradient: RadialGradient(
-            colors: [cor, cor.withValues(alpha: 0)],
-          ),
+          gradient: RadialGradient(colors: [cor, cor.withValues(alpha: 0)]),
         ),
       ),
     );
+  }
+
+  Widget _alertaTiposEntregaPendente() {
+    return Container(
+      margin: const EdgeInsets.only(bottom: 16),
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: Colors.red.shade50,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: Colors.red.shade300, width: 1.2),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                padding: const EdgeInsets.all(7),
+                decoration: BoxDecoration(
+                  color: Colors.red.shade100,
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Icon(
+                  Icons.warning_amber_rounded,
+                  color: Colors.red.shade800,
+                  size: 22,
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  'Configure os tipos de entrega',
+                  style: TextStyle(
+                    fontSize: 14.5,
+                    fontWeight: FontWeight.w800,
+                    color: Colors.red.shade900,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Text(
+            'Sua loja ainda não informou quais veículos aceita para entregas '
+            '(bicicleta, moto, carro ou carro frete). Sem essa configuração '
+            'o sistema usa um padrão genérico que pode não atender seus '
+            'produtos — o que leva a recusas de entregadores e atrasos.',
+            style: TextStyle(
+              fontSize: 12.5,
+              height: 1.4,
+              color: Colors.red.shade900,
+            ),
+          ),
+          const SizedBox(height: 12),
+          SizedBox(
+            width: double.infinity,
+            child: FilledButton.icon(
+              onPressed: () => Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                  builder: (_) => const TiposEntregaLojaScreen(),
+                ),
+              ),
+              style: FilledButton.styleFrom(
+                backgroundColor: Colors.red.shade700,
+                foregroundColor: Colors.white,
+                padding: const EdgeInsets.symmetric(vertical: 12),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(10),
+                ),
+              ),
+              icon: const Icon(Icons.arrow_forward_rounded, size: 18),
+              label: const Text(
+                'Configurar agora',
+                style: TextStyle(fontWeight: FontWeight.w800),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Alerta âmbar exibido quando um entregador cancelou uma corrida desta
+  /// loja reportando "veículo incompatível". Sinal que a config de
+  /// `tipos_entrega_permitidos` pode estar inconsistente com o que a loja
+  /// realmente entrega. Não bloqueia nada — só chama atenção. O lojista
+  /// pode dispensar após revisar.
+  Widget _alertaTiposEntregaIncompat(_AlertaIncompat a) {
+    final ultimo = a.ultimoEm;
+    final ultimoTxt = ultimo == null
+        ? ''
+        : ' (último em ${DateFormat('dd/MM HH:mm').format(ultimo)})';
+    final tiposAceitos = a.ultimoTiposAceitosLoja
+        .map(TiposEntrega.rotulo)
+        .join(', ');
+    final tipoEntreg = a.ultimoTipoEntregador.isEmpty
+        ? 'não informado'
+        : TiposEntrega.rotulo(a.ultimoTipoEntregador);
+
+    return Container(
+      margin: const EdgeInsets.only(bottom: 16),
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: Colors.amber.shade50,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: Colors.amber.shade400, width: 1.2),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                padding: const EdgeInsets.all(7),
+                decoration: BoxDecoration(
+                  color: Colors.amber.shade100,
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Icon(
+                  Icons.pedal_bike_rounded,
+                  color: Colors.amber.shade900,
+                  size: 22,
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  'Revise os tipos de entrega',
+                  style: TextStyle(
+                    fontSize: 14.5,
+                    fontWeight: FontWeight.w800,
+                    color: Colors.amber.shade900,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Text(
+            'Entregadores já reportaram ${a.totalUltimos30d} cancelamento(s) '
+            'desta loja marcando "produto incompatível com meu veículo"$ultimoTxt. '
+            'Isso não penaliza o entregador e o pedido foi redespachado '
+            'automaticamente — mas indica que a configuração atual pode não '
+            'refletir a carga real dos seus produtos.',
+            style: TextStyle(
+              fontSize: 12.5,
+              height: 1.4,
+              color: Colors.amber.shade900,
+            ),
+          ),
+          const SizedBox(height: 8),
+          Container(
+            padding: const EdgeInsets.all(9),
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: Colors.amber.shade200),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Último evento',
+                  style: TextStyle(
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: 0.9,
+                    color: Colors.amber.shade900,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text.rich(
+                  TextSpan(
+                    style: const TextStyle(fontSize: 12, height: 1.35),
+                    children: [
+                      const TextSpan(text: 'Veículo do entregador: '),
+                      TextSpan(
+                        text: tipoEntreg,
+                        style: const TextStyle(fontWeight: FontWeight.w700),
+                      ),
+                    ],
+                  ),
+                ),
+                if (tiposAceitos.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 2),
+                    child: Text.rich(
+                      TextSpan(
+                        style: const TextStyle(fontSize: 12, height: 1.35),
+                        children: [
+                          const TextSpan(text: 'Sua loja aceita: '),
+                          TextSpan(
+                            text: tiposAceitos,
+                            style: const TextStyle(fontWeight: FontWeight.w700),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              Expanded(
+                child: OutlinedButton.icon(
+                  onPressed: _dispensarAlertaIncompat,
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: Colors.amber.shade900,
+                    side: BorderSide(color: Colors.amber.shade400),
+                    padding: const EdgeInsets.symmetric(vertical: 10),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                  ),
+                  icon: const Icon(Icons.check_rounded, size: 16),
+                  label: const Text(
+                    'Já revisei',
+                    style: TextStyle(fontWeight: FontWeight.w700),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: FilledButton.icon(
+                  onPressed: () => Navigator.of(context).push(
+                    MaterialPageRoute<void>(
+                      builder: (_) => const TiposEntregaLojaScreen(),
+                    ),
+                  ),
+                  style: FilledButton.styleFrom(
+                    backgroundColor: Colors.amber.shade800,
+                    foregroundColor: Colors.white,
+                    padding: const EdgeInsets.symmetric(vertical: 10),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                  ),
+                  icon: const Icon(Icons.tune_rounded, size: 16),
+                  label: const Text(
+                    'Revisar',
+                    style: TextStyle(fontWeight: FontWeight.w700),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Grava `dispensado_em = now` dentro de `alerta_tipos_entrega_incompat`.
+  /// A UI passa a esconder o alerta quando `dispensado_em >= ultimo_em`.
+  /// Não zera o contador — preserva o histórico.
+  Future<void> _dispensarAlertaIncompat() async {
+    try {
+      await FirebaseFirestore.instance.collection('users').doc(_uidLoja).set({
+        'alerta_tipos_entrega_incompat': {
+          'dispensado_em': FieldValue.serverTimestamp(),
+        },
+      }, SetOptions(merge: true));
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Alerta dispensado. Reaparece se houver novo caso.'),
+          duration: Duration(seconds: 2),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('Falha ao dispensar: $e')));
+    }
   }
 
   Widget _tituloSecao(String label, String titulo) {
@@ -743,53 +1053,75 @@ class _LojistaDashboardScreenState extends State<LojistaDashboardScreen> {
   List<Widget> _menusLojistaPorNivel(
     Map<String, dynamic> dados, {
     int? badgeNovos,
+    int? badgeEncomendas,
   }) {
     final itens = <Widget>[];
 
     // Nível 1+: Pedidos (todos veem)
-    itens.add(_buildMenuCard(
-      context,
-      titulo: 'Gestão de pedidos',
-      subtitulo: 'Aceite, recuse e acompanhe entregas',
-      icone: Icons.receipt_long_rounded,
-      cor: const Color(0xFF2E6BE6),
-      telaDestino: LojistaPedidosScreen(uidLoja: _uidLoja),
-      badgeCount: badgeNovos,
-    ));
+    itens.add(
+      _buildMenuCard(
+        context,
+        titulo: 'Gestão de pedidos',
+        subtitulo: 'Aceite, recuse e acompanhe entregas',
+        icone: Icons.receipt_long_rounded,
+        cor: const Color(0xFF2E6BE6),
+        telaDestino: LojistaPedidosScreen(uidLoja: _uidLoja),
+        badgeCount: badgeNovos,
+      ),
+    );
+
+    itens.add(const SizedBox(height: 12));
+    itens.add(
+      _buildMenuCard(
+        context,
+        titulo: 'Encomendas',
+        subtitulo: 'Propostas e mensagens de clientes',
+        icone: Icons.handshake_outlined,
+        cor: const Color(0xFF5E35B1),
+        telaDestino: LojistaEncomendasScreen(uidLoja: _uidLoja),
+        badgeCount: badgeEncomendas,
+      ),
+    );
 
     // Nível 2+: Produtos
     if (_nivel >= 2) {
       itens.add(const SizedBox(height: 12));
-      itens.add(_buildMenuCard(
-        context,
-        titulo: 'Meu estoque',
-        subtitulo: 'Cadastre e edite seus produtos',
-        icone: Icons.inventory_2_rounded,
-        cor: const Color(0xFF0F9D8A),
-        telaDestino: LojistaProdutosScreen(uidLoja: _uidLoja),
-      ));
+      itens.add(
+        _buildMenuCard(
+          context,
+          titulo: 'Meu estoque',
+          subtitulo: 'Cadastre e edite seus produtos',
+          icone: Icons.inventory_2_rounded,
+          cor: const Color(0xFF0F9D8A),
+          telaDestino: LojistaProdutosScreen(uidLoja: _uidLoja),
+        ),
+      );
     }
 
     // Nível 3: Config + Avaliações
     if (_nivel >= 3) {
       itens.add(const SizedBox(height: 12));
-      itens.add(_buildMenuCard(
-        context,
-        titulo: 'Configurações da loja',
-        subtitulo: 'Horários, nome e status de funcionamento',
-        icone: Icons.storefront_rounded,
-        cor: diPertinRoxo,
-        telaDestino: LojistaConfigScreen(dadosAtuaisDaLoja: dados),
-      ));
+      itens.add(
+        _buildMenuCard(
+          context,
+          titulo: 'Configurações da loja',
+          subtitulo: 'Horários, nome e status de funcionamento',
+          icone: Icons.storefront_rounded,
+          cor: diPertinRoxo,
+          telaDestino: LojistaConfigScreen(dadosAtuaisDaLoja: dados),
+        ),
+      );
       itens.add(const SizedBox(height: 12));
-      itens.add(_buildMenuCard(
-        context,
-        titulo: 'Avaliações de clientes',
-        subtitulo: 'Feedbacks e notas da sua loja',
-        icone: Icons.star_rounded,
-        cor: const Color(0xFFE5A21B),
-        telaDestino: LojistaAvaliacoesScreen(uidLoja: _uidLoja),
-      ));
+      itens.add(
+        _buildMenuCard(
+          context,
+          titulo: 'Avaliações de clientes',
+          subtitulo: 'Feedbacks e notas da sua loja',
+          icone: Icons.star_rounded,
+          cor: const Color(0xFFE5A21B),
+          telaDestino: LojistaAvaliacoesScreen(uidLoja: _uidLoja),
+        ),
+      );
     }
 
     return itens;
@@ -806,7 +1138,9 @@ class _LojistaDashboardScreenState extends State<LojistaDashboardScreen> {
     final codigo = LojistaMotivoRecusa.codigoDoDocumento(dados);
     final rotulo = codigo != null ? LojistaMotivoRecusa.rotulo(codigo) : null;
     final mensagem = (dados['motivo_recusa'] ?? '').toString().trim();
-    final descricao = (dados['motivo_recusa_descricao'] ?? '').toString().trim();
+    final descricao = (dados['motivo_recusa_descricao'] ?? '')
+        .toString()
+        .trim();
 
     return SingleChildScrollView(
       padding: const EdgeInsets.all(24),
@@ -862,8 +1196,11 @@ class _LojistaDashboardScreenState extends State<LojistaDashboardScreen> {
               children: [
                 Row(
                   children: [
-                    Icon(Icons.info_outline,
-                        color: Colors.red.shade700, size: 20),
+                    Icon(
+                      Icons.info_outline,
+                      color: Colors.red.shade700,
+                      size: 20,
+                    ),
                     const SizedBox(width: 8),
                     Text(
                       'Motivo da recusa',
@@ -918,16 +1255,17 @@ class _LojistaDashboardScreenState extends State<LojistaDashboardScreen> {
             padding: const EdgeInsets.all(16),
             decoration: BoxDecoration(
               color: diPertinRoxo.withValues(alpha: 0.06),
-              border: Border.all(
-                color: diPertinRoxo.withValues(alpha: 0.25),
-              ),
+              border: Border.all(color: diPertinRoxo.withValues(alpha: 0.25)),
               borderRadius: BorderRadius.circular(12),
             ),
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Icon(Icons.event_available_outlined,
-                    color: diPertinRoxo, size: 22),
+                const Icon(
+                  Icons.event_available_outlined,
+                  color: diPertinRoxo,
+                  size: 22,
+                ),
                 const SizedBox(width: 10),
                 Expanded(
                   child: RichText(
@@ -1077,8 +1415,9 @@ class _LojistaDashboardScreenState extends State<LojistaDashboardScreen> {
                             border: Border.all(color: Colors.white, width: 2),
                             boxShadow: [
                               BoxShadow(
-                                color: const Color(0xFFE53935)
-                                    .withValues(alpha: 0.35),
+                                color: const Color(
+                                  0xFFE53935,
+                                ).withValues(alpha: 0.35),
                                 blurRadius: 8,
                                 offset: const Offset(0, 2),
                               ),
@@ -1214,6 +1553,63 @@ class _DotPulsanteState extends State<_DotPulsante>
           );
         },
       ),
+    );
+  }
+}
+
+/// Snapshot imutável do campo `alerta_tipos_entrega_incompat` persistido no
+/// doc do lojista. Criado pelo callable
+/// `entregadorCancelarPorIncompatibilidade` e dispensado pelo próprio
+/// lojista gravando `dispensado_em`.
+class _AlertaIncompat {
+  _AlertaIncompat({
+    required this.totalUltimos30d,
+    required this.ultimoEm,
+    required this.dispensadoEm,
+    required this.ultimoPedidoId,
+    required this.ultimoTipoEntregador,
+    required this.ultimoTiposAceitosLoja,
+  });
+
+  final int totalUltimos30d;
+  final DateTime? ultimoEm;
+  final DateTime? dispensadoEm;
+  final String ultimoPedidoId;
+  final String ultimoTipoEntregador;
+  final List<String> ultimoTiposAceitosLoja;
+
+  /// Ativo se houve pelo menos um evento e ainda não foi dispensado, ou se
+  /// o último evento é mais recente que o último dispensado_em.
+  bool get ativo {
+    if (totalUltimos30d <= 0) return false;
+    if (ultimoEm == null) return false;
+    if (dispensadoEm == null) return true;
+    return ultimoEm!.isAfter(dispensadoEm!);
+  }
+
+  static _AlertaIncompat? deDados(Map<String, dynamic>? d) {
+    if (d == null) return null;
+    final raw = d['alerta_tipos_entrega_incompat'];
+    if (raw is! Map) return null;
+    final m = Map<String, dynamic>.from(raw);
+    DateTime? ts(dynamic v) =>
+        v is Timestamp ? v.toDate() : (v is DateTime ? v : null);
+    final aceitos = (m['ultimo_tipos_aceitos_loja'] is Iterable)
+        ? List<String>.from(
+            (m['ultimo_tipos_aceitos_loja'] as Iterable)
+                .map((e) => e?.toString() ?? '')
+                .where((s) => s.isNotEmpty),
+          )
+        : <String>[];
+    return _AlertaIncompat(
+      totalUltimos30d: (m['total_ultimos_30d'] is num)
+          ? (m['total_ultimos_30d'] as num).toInt()
+          : 0,
+      ultimoEm: ts(m['ultimo_em']),
+      dispensadoEm: ts(m['dispensado_em']),
+      ultimoPedidoId: m['ultimo_pedido_id']?.toString() ?? '',
+      ultimoTipoEntregador: m['ultimo_tipo_entregador']?.toString() ?? '',
+      ultimoTiposAceitosLoja: aceitos,
     );
   }
 }

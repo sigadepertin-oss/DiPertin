@@ -1,9 +1,11 @@
-import 'package:depertin_web/widgets/botao_suporte_flutuante.dart';
-import 'package:depertin_web/widgets/campo_cidade_brasil_field.dart';
+import 'package:depertin_web/services/cidades_brasil_service.dart';
+import 'package:depertin_web/widgets/cidade_atendida_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_storage/firebase_storage.dart';
 import 'package:file_picker/file_picker.dart';
+import 'package:google_fonts/google_fonts.dart';
+import 'package:intl/intl.dart';
 import 'dart:typed_data';
 
 class UtilidadesScreen extends StatefulWidget {
@@ -16,6 +18,302 @@ class UtilidadesScreen extends StatefulWidget {
 class _UtilidadesScreenState extends State<UtilidadesScreen> {
   final Color diPertinRoxo = const Color(0xFF6A1B9A);
   final Color diPertinLaranja = const Color(0xFFFF8F00);
+
+  // Gradient reutilizável para o cabeçalho dos diálogos (idêntico ao AdminCity).
+  static const LinearGradient _gradienteDialog = LinearGradient(
+    colors: [Color(0xFF6A1B9A), Color(0xFF8E24AA), Color(0xFFAB47BC)],
+    begin: Alignment.topLeft,
+    end: Alignment.bottomRight,
+  );
+
+  /// Cache das 5.570 cidades IBGE, carregadas uma vez no initState e usadas
+  /// pelo [CidadeAtendidaPicker] em todos os pop-ups de anúncios.
+  List<CidadePickerItem> _cidadesIBGE = const [];
+
+  /// Dias de exibição inclusivos (início e fim contam no período).
+  static int _diasContratados(DateTime inicio, DateTime fim) {
+    final d = fim.difference(inicio).inDays + 1;
+    return d < 1 ? 1 : d;
+  }
+
+  static double _valorTotalDoPeriodo({
+    required double valorUnitario,
+    required String modalidade,
+    required int diasContratados,
+  }) {
+    if (valorUnitario <= 0) return 0;
+    if (modalidade == 'mensal') {
+      final meses = (diasContratados / 30).ceil().clamp(1, 9999);
+      return valorUnitario * meses;
+    }
+    return valorUnitario * diasContratados;
+  }
+
+  String _fmtBrl(double v) {
+    return NumberFormat.currency(locale: 'pt_BR', symbol: r'R$').format(v);
+  }
+
+  String _docIdReceitaUtilidade(String colecao, String anuncioId) {
+    final c = colecao.replaceAll('/', '_');
+    final a = anuncioId.replaceAll('/', '_');
+    return 'util_${c}_$a';
+  }
+  bool _carregandoCidades = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _carregarCidadesIBGE();
+  }
+
+  Future<void> _carregarCidadesIBGE() async {
+    try {
+      final todas = await CidadesBrasilService.todasCidades();
+      if (!mounted) return;
+      setState(() {
+        _cidadesIBGE = todas
+            .map((c) => CidadePickerItem(
+                  label: '${c.nome} — ${c.ufSigla}',
+                  nome: c.nome,
+                  uf: c.ufSigla,
+                  nomeNorm: _removerAcentos(
+                    c.nome.toLowerCase().replaceAll(RegExp(r'\s+'), ' '),
+                  ),
+                  ufNorm: c.ufSigla.toLowerCase(),
+                ))
+            .toList()
+          ..sort((a, b) => a.label.compareTo(b.label));
+        _carregandoCidades = false;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _carregandoCidades = false);
+    }
+  }
+
+  /// Converte a string salva no Firestore (ex.: "Toledo — PR" ou "toledo — pr")
+  /// em um [CidadePickerItem] navegável, procurando casamento na lista IBGE.
+  /// Retorna null se o campo estiver vazio ou não for encontrado.
+  CidadePickerItem? _cidadePickerFromRaw(String raw) {
+    final t = raw.trim();
+    if (t.isEmpty) return null;
+    final partes = t.split(RegExp(r'\s*[—–\-]\s*'));
+    if (partes.length < 2) return null;
+    final nomeNorm = _removerAcentos(
+      partes.first.trim().toLowerCase().replaceAll(RegExp(r'\s+'), ' '),
+    );
+    final ufNorm = partes.last.trim().toLowerCase();
+    for (final c in _cidadesIBGE) {
+      if (c.nomeNorm == nomeNorm && c.ufNorm == ufNorm) return c;
+    }
+    return null;
+  }
+
+  /// Widget padronizado para o campo "Cidade" dos pop-ups de anúncios.
+  /// Sincroniza o valor selecionado com o [TextEditingController] existente
+  /// (mantendo compat. com a lógica de salvamento que lê `.text.trim()`).
+  Widget _campoCidadeAnuncio({
+    required TextEditingController controller,
+    required VoidCallback onChanged,
+  }) {
+    final selecionada = _cidadePickerFromRaw(controller.text);
+    if (_carregandoCidades) {
+      return InputDecorator(
+        decoration: InputDecoration(
+          labelText: 'Cidade (carregando...)',
+          prefixIcon: const Icon(Icons.location_city_outlined),
+          suffixIcon: const Padding(
+            padding: EdgeInsets.all(12),
+            child: SizedBox(
+              width: 18,
+              height: 18,
+              child: CircularProgressIndicator(strokeWidth: 2),
+            ),
+          ),
+          border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+        ),
+        child: const SizedBox.shrink(),
+      );
+    }
+    return CidadeAtendidaPicker(
+      selecionada: selecionada,
+      todas: _cidadesIBGE,
+      label: 'Cidade',
+      placeholder: 'Toque para selecionar',
+      tituloDialog: 'Selecionar cidade do anúncio',
+      descricaoDialog:
+          '${_cidadesIBGE.length} cidades do Brasil. Deixe vazio para publicar em todo o país.',
+      permitirLimpar: true,
+      helperQuandoVazio: 'Em branco = anúncio exibido em todo o Brasil.',
+      onSelecionada: (sel) {
+        controller.text = sel.label;
+        onChanged();
+      },
+      onLimpar: () {
+        controller.text = '';
+        onChanged();
+      },
+    );
+  }
+
+  /// Cabeçalho padrão (gradient roxo + ícone + título + subtítulo) usado em
+  /// todos os diálogos de anúncios, inspirado no pop-up "Novo AdminCity".
+  Widget _buildDialogHeader({
+    required IconData icone,
+    required String titulo,
+    required String subtitulo,
+    VoidCallback? onFechar,
+  }) {
+    return Container(
+      decoration: const BoxDecoration(gradient: _gradienteDialog),
+      padding: const EdgeInsets.fromLTRB(22, 20, 12, 20),
+      child: Row(
+        children: [
+          Container(
+            width: 46,
+            height: 46,
+            decoration: BoxDecoration(
+              color: Colors.white.withOpacity(0.18),
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: Icon(icone, color: Colors.white),
+          ),
+          const SizedBox(width: 14),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  titulo,
+                  style: GoogleFonts.plusJakartaSans(
+                    fontSize: 19,
+                    fontWeight: FontWeight.w800,
+                    color: Colors.white,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  subtitulo,
+                  style: GoogleFonts.plusJakartaSans(
+                    fontSize: 12,
+                    color: Colors.white.withOpacity(0.82),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          if (onFechar != null)
+            IconButton(
+              icon: const Icon(Icons.close_rounded, color: Colors.white),
+              tooltip: 'Fechar',
+              onPressed: onFechar,
+            ),
+        ],
+      ),
+    );
+  }
+
+  /// Wrapper de [Dialog] com shell elegante idêntico ao "Novo AdminCity":
+  /// borda arredondada, sombra, clipBehavior e largura fixa de 520 px.
+  Widget _dialogElegante({
+    required Widget header,
+    required Widget corpo,
+    required Widget rodape,
+  }) {
+    return Dialog(
+      backgroundColor: Colors.transparent,
+      insetPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 24),
+      child: Container(
+        width: 560,
+        constraints: const BoxConstraints(maxHeight: 720),
+        decoration: BoxDecoration(
+          color: Colors.white,
+          borderRadius: BorderRadius.circular(20),
+          boxShadow: [
+            BoxShadow(
+              color: Colors.black.withOpacity(0.18),
+              blurRadius: 30,
+              offset: const Offset(0, 12),
+            ),
+          ],
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            header,
+            Flexible(
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.fromLTRB(24, 22, 24, 8),
+                child: corpo,
+              ),
+            ),
+            rodape,
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// Rodapé padrão com botões Cancelar (à esquerda) e Ação primária (laranja).
+  Widget _buildDialogRodape({
+    required VoidCallback? onCancelar,
+    required VoidCallback? onAcao,
+    required String labelAcao,
+    required IconData iconeAcao,
+    bool isLoading = false,
+  }) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(24, 10, 24, 18),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.end,
+        children: [
+          TextButton(
+            onPressed: isLoading ? null : onCancelar,
+            child: Text(
+              'Cancelar',
+              style: GoogleFonts.plusJakartaSans(
+                fontWeight: FontWeight.w600,
+                color: Colors.grey.shade700,
+              ),
+            ),
+          ),
+          const SizedBox(width: 8),
+          ElevatedButton.icon(
+            onPressed: isLoading ? null : onAcao,
+            icon: isLoading
+                ? const SizedBox(
+                    width: 16,
+                    height: 16,
+                    child: CircularProgressIndicator(
+                      color: Colors.white,
+                      strokeWidth: 2,
+                    ),
+                  )
+                : Icon(iconeAcao, color: Colors.white, size: 18),
+            label: Text(
+              labelAcao,
+              style: GoogleFonts.plusJakartaSans(
+                color: Colors.white,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+            style: ElevatedButton.styleFrom(
+              backgroundColor: diPertinLaranja,
+              padding:
+                  const EdgeInsets.symmetric(horizontal: 22, vertical: 14),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(10),
+              ),
+              elevation: 0,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
 
   /// Normaliza o par "município — UF" mantendo o mesmo formato que o app
   /// espera em `LocationService.cidadeCampoCorrespondeUsuario`.
@@ -402,9 +700,14 @@ class _UtilidadesScreenState extends State<UtilidadesScreen> {
     required ValueChanged<String> onModalidade,
     required ValueChanged<DateTime> onInicio,
     required ValueChanged<DateTime> onFim,
+    VoidCallback? onValorChanged,
   }) {
     String fmt(DateTime d) =>
         '${d.day.toString().padLeft(2, '0')}/${d.month.toString().padLeft(2, '0')}/${d.year}';
+    final dias = _diasContratados(dtInicio, dtFim);
+    final unit = double.tryParse(valorC.text.replaceAll(',', '.')) ?? 0;
+    final totalPrev =
+        _valorTotalDoPeriodo(valorUnitario: unit, modalidade: modalidade, diasContratados: dias);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -415,6 +718,7 @@ class _UtilidadesScreenState extends State<UtilidadesScreen> {
             Expanded(
               child: TextField(
                 controller: valorC,
+                onChanged: onValorChanged != null ? (_) => onValorChanged() : null,
                 keyboardType: TextInputType.number,
                 decoration: InputDecoration(
                   labelText: modalidade == 'diario' ? "Valor/dia (R\$)" : "Valor/mês (R\$)",
@@ -430,7 +734,10 @@ class _UtilidadesScreenState extends State<UtilidadesScreen> {
                 ButtonSegment(value: 'mensal', label: Text('Mês')),
               ],
               selected: {modalidade},
-              onSelectionChanged: (v) => onModalidade(v.first),
+              onSelectionChanged: (v) {
+                onModalidade(v.first);
+                onValorChanged?.call();
+              },
               style: SegmentedButton.styleFrom(
                 selectedBackgroundColor: diPertinLaranja,
                 selectedForegroundColor: Colors.white,
@@ -445,7 +752,10 @@ class _UtilidadesScreenState extends State<UtilidadesScreen> {
               child: OutlinedButton.icon(
                 onPressed: () async {
                   final p = await showDatePicker(context: context, initialDate: dtInicio, firstDate: DateTime(2024), lastDate: DateTime(2030));
-                  if (p != null) onInicio(p);
+                  if (p != null) {
+                    onInicio(p);
+                    onValorChanged?.call();
+                  }
                 },
                 icon: const Icon(Icons.calendar_today, size: 16),
                 label: Text("Início: ${fmt(dtInicio)}"),
@@ -456,13 +766,54 @@ class _UtilidadesScreenState extends State<UtilidadesScreen> {
               child: OutlinedButton.icon(
                 onPressed: () async {
                   final p = await showDatePicker(context: context, initialDate: dtFim, firstDate: DateTime(2024), lastDate: DateTime(2030));
-                  if (p != null) onFim(p);
+                  if (p != null) {
+                    onFim(p);
+                    onValorChanged?.call();
+                  }
                 },
                 icon: const Icon(Icons.event_available, size: 16),
                 label: Text("Fim: ${fmt(dtFim)}"),
               ),
             ),
           ],
+        ),
+        const SizedBox(height: 12),
+        Container(
+          width: double.infinity,
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          decoration: BoxDecoration(
+            color: diPertinRoxo.withValues(alpha: 0.06),
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(color: diPertinRoxo.withValues(alpha: 0.15)),
+          ),
+          child: unit <= 0
+              ? Text(
+                  'Informe o valor unitário para ver o total do período.',
+                  style: TextStyle(fontSize: 12.5, color: Colors.grey.shade700, height: 1.25),
+                )
+              : Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Total no período',
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600,
+                        color: Colors.grey.shade700,
+                        letterSpacing: 0.2,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      '$dias ${dias == 1 ? 'dia' : 'dias'} × ${modalidade == 'mensal' ? 'valor mensal' : 'valor/dia'} → ${_fmtBrl(totalPrev)}',
+                      style: TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w800,
+                        color: diPertinRoxo,
+                      ),
+                    ),
+                  ],
+                ),
         ),
       ],
     );
@@ -471,37 +822,42 @@ class _UtilidadesScreenState extends State<UtilidadesScreen> {
   void _aplicarFinanceiro(Map<String, dynamic> upd, TextEditingController valorC, String modalidade, DateTime dtInicio, DateTime dtFim) {
     final val = double.tryParse(valorC.text.replaceAll(',', '.')) ?? 0;
     if (val <= 0) return;
-    int dias = dtFim.difference(dtInicio).inDays;
-    if (dias <= 0) dias = 1;
-    double total;
+    final dias = _diasContratados(dtInicio, dtFim);
+    final total = _valorTotalDoPeriodo(valorUnitario: val, modalidade: modalidade, diasContratados: dias);
     if (modalidade == 'mensal') {
-      final meses = (dias / 30).ceil().clamp(1, 9999);
-      total = val * meses;
       upd['valor_mensal'] = val;
     } else {
-      total = val * dias;
       upd['valor_diario'] = val;
     }
     upd['modalidade_valor'] = modalidade;
     upd['data_inicio'] = Timestamp.fromDate(dtInicio);
     upd['data_fim'] = Timestamp.fromDate(dtFim);
     upd['valor_total'] = total;
+    upd['qtd_dias_contratados'] = dias;
     upd['gera_receita'] = true;
   }
 
-  Future<void> _registrarReceitaSeValor(TextEditingController valorC, String modalidade, DateTime dtInicio, DateTime dtFim, String tipo, String titulo, String pagador) async {
+  /// Espelha uma linha no extrato com ID estável: ao reeditar o anúncio, substitui
+  /// o valor (sem duplicar no Livro Caixa — KPI usa o doc do anúncio).
+  Future<void> _sincronizarReceitaUtilidade({
+    required String colecaoFirestore,
+    required String anuncioDocId,
+    required TextEditingController valorC,
+    required String modalidade,
+    required DateTime dtInicio,
+    required DateTime dtFim,
+    required String tipoReceita,
+    required String titulo,
+    required String pagador,
+  }) async {
     final val = double.tryParse(valorC.text.replaceAll(',', '.')) ?? 0;
     if (val <= 0) return;
-    int dias = dtFim.difference(dtInicio).inDays;
-    if (dias <= 0) dias = 1;
-    double total;
-    if (modalidade == 'mensal') {
-      total = val * (dias / 30).ceil().clamp(1, 9999);
-    } else {
-      total = val * dias;
-    }
-    await FirebaseFirestore.instance.collection('receitas_app').add({
-      'tipo_receita': tipo,
+    final dias = _diasContratados(dtInicio, dtFim);
+    final total =
+        _valorTotalDoPeriodo(valorUnitario: val, modalidade: modalidade, diasContratados: dias);
+    final rid = _docIdReceitaUtilidade(colecaoFirestore, anuncioDocId);
+    await FirebaseFirestore.instance.collection('receitas_app').doc(rid).set({
+      'tipo_receita': tipoReceita,
       'titulo_referencia': titulo,
       'nome_pagador': pagador,
       'valor_total': total,
@@ -510,8 +866,11 @@ class _UtilidadesScreenState extends State<UtilidadesScreen> {
       'data_inicio': Timestamp.fromDate(dtInicio),
       'data_fim': Timestamp.fromDate(dtFim),
       'qtd_dias': dias,
+      'utilidade_colecao': colecaoFirestore,
+      'utilidade_anuncio_id': anuncioDocId,
+      'livro_caixa_manual': false,
       'data_registro': FieldValue.serverTimestamp(),
-    });
+    }, SetOptions(merge: true));
   }
 
   void _editarVaga(String id, Map<String, dynamic> dados) {
@@ -543,75 +902,109 @@ class _UtilidadesScreenState extends State<UtilidadesScreen> {
             }
           }
 
-          return AlertDialog(
-          title: Text("Editar Vaga", style: TextStyle(color: diPertinRoxo, fontWeight: FontWeight.bold)),
-          content: SizedBox(
-            width: 500,
-            child: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  TextField(controller: cargoC, decoration: const InputDecoration(labelText: "Cargo da Vaga", border: OutlineInputBorder())),
-                  const SizedBox(height: 12),
-                  TextField(controller: empresaC, decoration: const InputDecoration(labelText: "Nome da Empresa", border: OutlineInputBorder())),
-                  const SizedBox(height: 12),
-                  CampoCidadeBrasilField(controller: cidadeC, decoration: const InputDecoration(labelText: "Cidade (deixe vazio para todo o Brasil)", hintText: "Digite e selecione da lista (ex.: Toledo — PR)", helperText: "Selecione pela lista para salvar com UF.", border: OutlineInputBorder())),
-                  const SizedBox(height: 12),
-                  TextField(controller: descC, maxLines: 3, decoration: const InputDecoration(labelText: "Descrição Completa", border: OutlineInputBorder())),
-                  const SizedBox(height: 12),
-                  TextField(controller: contatoC, decoration: const InputDecoration(labelText: "Telefone / Contato", border: OutlineInputBorder())),
-                  const SizedBox(height: 12),
-                  TextField(controller: emailC, keyboardType: TextInputType.emailAddress, decoration: const InputDecoration(labelText: "E-mail", prefixIcon: Icon(Icons.email_outlined), border: OutlineInputBorder())),
-                  const SizedBox(height: 12),
-                  _buildCampoFotoUtilidade(
-                    imagemBytes: imagemBytes,
-                    imagemUrlAtual: removerImagem ? null : imagemUrlAtual,
-                    onEscolher: escolherFoto,
-                    onRemover: () => setDlg(() {
-                      imagemBytes = null;
-                      imagemUrlAtual = null;
-                      removerImagem = true;
-                    }),
-                  ),
-                  const Divider(height: 24),
-                  _buildSecaoFinanceira(valorC: valorC, modalidade: modalidade, dtInicio: dtInicio, dtFim: dtFim, onModalidade: (v) => setDlg(() => modalidade = v), onInicio: (d) => setDlg(() => dtInicio = d), onFim: (d) => setDlg(() => dtFim = d)),
-                ],
-              ),
+          Future<void> salvar() async {
+            final cidadeRaw = cidadeC.text.trim();
+            if (!_cidadeAnuncioValida(cidadeRaw)) {
+              _alertaCidadeInvalida(context);
+              return;
+            }
+            final upd = <String, dynamic>{
+              'cargo': cargoC.text.trim(),
+              'empresa': empresaC.text.trim(),
+              'cidade': cidadeRaw,
+              'cidade_normalizada': _normalizarCidade(cidadeRaw),
+              'descricao': descC.text.trim(),
+              'contato': contatoC.text.trim(),
+            };
+            if (emailC.text.trim().isNotEmpty) {
+              upd['email'] = emailC.text.trim();
+            }
+            if (imagemBytes != null) {
+              upd['imagem_url'] =
+                  await _uploadImagemUtilidade(imagemBytes!);
+            } else if (removerImagem) {
+              upd['imagem_url'] = '';
+            }
+            _aplicarFinanceiro(upd, valorC, modalidade, dtInicio, dtFim);
+            await FirebaseFirestore.instance
+                .collection('vagas')
+                .doc(id)
+                .update(upd);
+            await _sincronizarReceitaUtilidade(
+              colecaoFirestore: 'vagas',
+              anuncioDocId: id,
+              valorC: valorC,
+              modalidade: modalidade,
+              dtInicio: dtInicio,
+              dtFim: dtFim,
+              tipoReceita: 'Vagas',
+              titulo: cargoC.text,
+              pagador: dados['nome_dono']?.toString() ?? '',
+            );
+            if (context.mounted) {
+              Navigator.pop(context);
+              ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+                content: Text('Vaga atualizada!'),
+                backgroundColor: Colors.green,
+              ));
+            }
+          }
+
+          return _dialogElegante(
+            header: _buildDialogHeader(
+              icone: Icons.work_outline_rounded,
+              titulo: 'Editar Vaga',
+              subtitulo: 'Atualize os dados da vaga publicada.',
             ),
-          ),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(context), child: const Text("Cancelar")),
-            ElevatedButton(
-              onPressed: () async {
-                final cidadeRaw = cidadeC.text.trim();
-                if (!_cidadeAnuncioValida(cidadeRaw)) {
-                  _alertaCidadeInvalida(context);
-                  return;
-                }
-                final upd = <String, dynamic>{
-                  'cargo': cargoC.text.trim(),
-                  'empresa': empresaC.text.trim(),
-                  'cidade': cidadeRaw,
-                  'cidade_normalizada': _normalizarCidade(cidadeRaw),
-                  'descricao': descC.text.trim(),
-                  'contato': contatoC.text.trim(),
-                };
-                if (emailC.text.trim().isNotEmpty) upd['email'] = emailC.text.trim();
-                if (imagemBytes != null) {
-                  upd['imagem_url'] = await _uploadImagemUtilidade(imagemBytes!);
-                } else if (removerImagem) {
-                  upd['imagem_url'] = '';
-                }
-                _aplicarFinanceiro(upd, valorC, modalidade, dtInicio, dtFim);
-                await FirebaseFirestore.instance.collection('vagas').doc(id).update(upd);
-                await _registrarReceitaSeValor(valorC, modalidade, dtInicio, dtFim, 'Vagas', cargoC.text, dados['nome_dono'] ?? '');
-                if (context.mounted) { Navigator.pop(context); ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Vaga atualizada!'), backgroundColor: Colors.green)); }
-              },
-              style: ElevatedButton.styleFrom(backgroundColor: diPertinLaranja, foregroundColor: Colors.white),
-              child: const Text("Salvar"),
+            rodape: _buildDialogRodape(
+              onCancelar: () => Navigator.pop(context),
+              onAcao: salvar,
+              labelAcao: 'Salvar alterações',
+              iconeAcao: Icons.save_rounded,
             ),
-          ],
-        );
+            corpo: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                TextField(controller: cargoC, decoration: const InputDecoration(labelText: "Cargo da Vaga", border: OutlineInputBorder())),
+                const SizedBox(height: 12),
+                TextField(controller: empresaC, decoration: const InputDecoration(labelText: "Nome da Empresa", border: OutlineInputBorder())),
+                const SizedBox(height: 12),
+                _campoCidadeAnuncio(
+                  controller: cidadeC,
+                  onChanged: () => setDlg(() {}),
+                ),
+                const SizedBox(height: 12),
+                TextField(controller: descC, maxLines: 3, decoration: const InputDecoration(labelText: "Descrição Completa", border: OutlineInputBorder())),
+                const SizedBox(height: 12),
+                TextField(controller: contatoC, decoration: const InputDecoration(labelText: "Telefone / Contato", border: OutlineInputBorder())),
+                const SizedBox(height: 12),
+                TextField(controller: emailC, keyboardType: TextInputType.emailAddress, decoration: const InputDecoration(labelText: "E-mail", prefixIcon: Icon(Icons.email_outlined), border: OutlineInputBorder())),
+                const SizedBox(height: 12),
+                _buildCampoFotoUtilidade(
+                  imagemBytes: imagemBytes,
+                  imagemUrlAtual: removerImagem ? null : imagemUrlAtual,
+                  onEscolher: escolherFoto,
+                  onRemover: () => setDlg(() {
+                    imagemBytes = null;
+                    imagemUrlAtual = null;
+                    removerImagem = true;
+                  }),
+                ),
+                const Divider(height: 24),
+                _buildSecaoFinanceira(
+                  valorC: valorC,
+                  modalidade: modalidade,
+                  dtInicio: dtInicio,
+                  dtFim: dtFim,
+                  onModalidade: (v) => setDlg(() => modalidade = v),
+                  onInicio: (d) => setDlg(() => dtInicio = d),
+                  onFim: (d) => setDlg(() => dtFim = d),
+                  onValorChanged: () => setDlg(() {}),
+                ),
+              ],
+            ),
+          );
         },
       ),
     );
@@ -650,75 +1043,106 @@ class _UtilidadesScreenState extends State<UtilidadesScreen> {
             }
           }
 
-          return AlertDialog(
-          title: Text(
-            "Editar Destaque",
-            style: TextStyle(color: diPertinRoxo, fontWeight: FontWeight.bold),
-          ),
-          content: SizedBox(
-            width: 500,
-            child: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  TextField(controller: tituloC, decoration: const InputDecoration(labelText: "Título", border: OutlineInputBorder())),
-                  const SizedBox(height: 12),
-                  TextField(controller: categoriaC, decoration: const InputDecoration(labelText: "Categoria Profissional", border: OutlineInputBorder())),
-                  const SizedBox(height: 12),
-                  CampoCidadeBrasilField(controller: cidadeC, decoration: const InputDecoration(labelText: "Cidade (deixe vazio para todo o Brasil)", hintText: "Digite e selecione da lista (ex.: Toledo — PR)", helperText: "Selecione pela lista para salvar com UF.", border: OutlineInputBorder())),
-                  const SizedBox(height: 12),
-                  TextField(controller: telefoneC, decoration: const InputDecoration(labelText: "Telefone / Contato", border: OutlineInputBorder())),
-                  const SizedBox(height: 12),
-                  TextField(controller: emailC, keyboardType: TextInputType.emailAddress, decoration: const InputDecoration(labelText: "E-mail", prefixIcon: Icon(Icons.email_outlined), border: OutlineInputBorder())),
-                  const SizedBox(height: 12),
-                  _buildCampoFotoUtilidade(
-                    imagemBytes: imagemBytes,
-                    imagemUrlAtual: removerImagem ? null : imagemUrlAtual,
-                    onEscolher: escolherFoto,
-                    onRemover: () => setDlg(() {
-                      imagemBytes = null;
-                      imagemUrlAtual = null;
-                      removerImagem = true;
-                    }),
-                  ),
-                  const Divider(height: 24),
-                  _buildSecaoFinanceira(valorC: valorC, modalidade: modalidade, dtInicio: dtInicio, dtFim: dtFim, onModalidade: (v) => setDlg(() => modalidade = v), onInicio: (d) => setDlg(() => dtInicio = d), onFim: (d) => setDlg(() => dtFim = d)),
-                ],
-              ),
+          Future<void> salvar() async {
+            final cidadeRaw = cidadeC.text.trim();
+            if (!_cidadeAnuncioValida(cidadeRaw)) {
+              _alertaCidadeInvalida(context);
+              return;
+            }
+            final upd = <String, dynamic>{
+              'titulo': tituloC.text.trim(),
+              'categoria': categoriaC.text.trim(),
+              'cidade': cidadeRaw,
+              'cidade_normalizada': _normalizarCidade(cidadeRaw),
+              'telefone': telefoneC.text.trim(),
+            };
+            if (emailC.text.trim().isNotEmpty) {
+              upd['email'] = emailC.text.trim();
+            }
+            if (imagemBytes != null) {
+              upd['imagem_url'] =
+                  await _uploadImagemUtilidade(imagemBytes!);
+            } else if (removerImagem) {
+              upd['imagem_url'] = '';
+            }
+            _aplicarFinanceiro(upd, valorC, modalidade, dtInicio, dtFim);
+            await FirebaseFirestore.instance
+                .collection('servicos_destaque')
+                .doc(id)
+                .update(upd);
+            await _sincronizarReceitaUtilidade(
+              colecaoFirestore: 'servicos_destaque',
+              anuncioDocId: id,
+              valorC: valorC,
+              modalidade: modalidade,
+              dtInicio: dtInicio,
+              dtFim: dtFim,
+              tipoReceita: 'Destaques',
+              titulo: tituloC.text,
+              pagador: dados['nome_dono']?.toString() ?? '',
+            );
+            if (context.mounted) {
+              Navigator.pop(context);
+              ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+                content: Text('Destaque atualizado!'),
+                backgroundColor: Colors.green,
+              ));
+            }
+          }
+
+          return _dialogElegante(
+            header: _buildDialogHeader(
+              icone: Icons.star_rounded,
+              titulo: 'Editar Destaque',
+              subtitulo: 'Atualize os dados do serviço destacado.',
             ),
-          ),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(context), child: const Text("Cancelar")),
-            ElevatedButton(
-              onPressed: () async {
-                final cidadeRaw = cidadeC.text.trim();
-                if (!_cidadeAnuncioValida(cidadeRaw)) {
-                  _alertaCidadeInvalida(context);
-                  return;
-                }
-                final upd = <String, dynamic>{
-                  'titulo': tituloC.text.trim(),
-                  'categoria': categoriaC.text.trim(),
-                  'cidade': cidadeRaw,
-                  'cidade_normalizada': _normalizarCidade(cidadeRaw),
-                  'telefone': telefoneC.text.trim(),
-                };
-                if (emailC.text.trim().isNotEmpty) upd['email'] = emailC.text.trim();
-                if (imagemBytes != null) {
-                  upd['imagem_url'] = await _uploadImagemUtilidade(imagemBytes!);
-                } else if (removerImagem) {
-                  upd['imagem_url'] = '';
-                }
-                _aplicarFinanceiro(upd, valorC, modalidade, dtInicio, dtFim);
-                await FirebaseFirestore.instance.collection('servicos_destaque').doc(id).update(upd);
-                await _registrarReceitaSeValor(valorC, modalidade, dtInicio, dtFim, 'Destaques', tituloC.text, dados['nome_dono'] ?? '');
-                if (context.mounted) { Navigator.pop(context); ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Destaque atualizado!'), backgroundColor: Colors.green)); }
-              },
-              style: ElevatedButton.styleFrom(backgroundColor: diPertinLaranja, foregroundColor: Colors.white),
-              child: const Text("Salvar"),
+            rodape: _buildDialogRodape(
+              onCancelar: () => Navigator.pop(context),
+              onAcao: salvar,
+              labelAcao: 'Salvar alterações',
+              iconeAcao: Icons.save_rounded,
             ),
-          ],
-        );
+            corpo: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                TextField(controller: tituloC, decoration: const InputDecoration(labelText: "Título", border: OutlineInputBorder())),
+                const SizedBox(height: 12),
+                TextField(controller: categoriaC, decoration: const InputDecoration(labelText: "Categoria Profissional", border: OutlineInputBorder())),
+                const SizedBox(height: 12),
+                _campoCidadeAnuncio(
+                  controller: cidadeC,
+                  onChanged: () => setDlg(() {}),
+                ),
+                const SizedBox(height: 12),
+                TextField(controller: telefoneC, decoration: const InputDecoration(labelText: "Telefone / Contato", border: OutlineInputBorder())),
+                const SizedBox(height: 12),
+                TextField(controller: emailC, keyboardType: TextInputType.emailAddress, decoration: const InputDecoration(labelText: "E-mail", prefixIcon: Icon(Icons.email_outlined), border: OutlineInputBorder())),
+                const SizedBox(height: 12),
+                _buildCampoFotoUtilidade(
+                  imagemBytes: imagemBytes,
+                  imagemUrlAtual: removerImagem ? null : imagemUrlAtual,
+                  onEscolher: escolherFoto,
+                  onRemover: () => setDlg(() {
+                    imagemBytes = null;
+                    imagemUrlAtual = null;
+                    removerImagem = true;
+                  }),
+                ),
+                const Divider(height: 24),
+                _buildSecaoFinanceira(
+                  valorC: valorC,
+                  modalidade: modalidade,
+                  dtInicio: dtInicio,
+                  dtFim: dtFim,
+                  onModalidade: (v) => setDlg(() => modalidade = v),
+                  onInicio: (d) => setDlg(() => dtInicio = d),
+                  onFim: (d) => setDlg(() => dtFim = d),
+                  onValorChanged: () => setDlg(() {}),
+                ),
+              ],
+            ),
+          );
         },
       ),
     );
@@ -751,69 +1175,103 @@ class _UtilidadesScreenState extends State<UtilidadesScreen> {
             }
           }
 
-          return AlertDialog(
-          title: Text("Editar Premium", style: TextStyle(color: diPertinRoxo, fontWeight: FontWeight.bold)),
-          content: SizedBox(
-            width: 500,
-            child: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  TextField(controller: tituloC, decoration: const InputDecoration(labelText: "Título", border: OutlineInputBorder())),
-                  const SizedBox(height: 12),
-                  TextField(controller: telefoneC, decoration: const InputDecoration(labelText: "Telefone / WhatsApp", border: OutlineInputBorder())),
-                  const SizedBox(height: 12),
-                  CampoCidadeBrasilField(controller: cidadeC, decoration: const InputDecoration(labelText: "Cidade (deixe vazio para todo o Brasil)", hintText: "Digite e selecione da lista (ex.: Toledo — PR)", helperText: "Selecione pela lista para salvar com UF.", border: OutlineInputBorder())),
-                  const SizedBox(height: 12),
-                  TextField(controller: emailC, keyboardType: TextInputType.emailAddress, decoration: const InputDecoration(labelText: "E-mail", prefixIcon: Icon(Icons.email_outlined), border: OutlineInputBorder())),
-                  const SizedBox(height: 12),
-                  _buildCampoFotoUtilidade(
-                    imagemBytes: imagemBytes,
-                    imagemUrlAtual: removerImagem ? null : imagemUrlAtual,
-                    onEscolher: escolherFoto,
-                    onRemover: () => setDlg(() {
-                      imagemBytes = null;
-                      imagemUrlAtual = null;
-                      removerImagem = true;
-                    }),
-                  ),
-                  const Divider(height: 24),
-                  _buildSecaoFinanceira(valorC: valorC, modalidade: modalidade, dtInicio: dtInicio, dtFim: dtFim, onModalidade: (v) => setDlg(() => modalidade = v), onInicio: (d) => setDlg(() => dtInicio = d), onFim: (d) => setDlg(() => dtFim = d)),
-                ],
-              ),
+          Future<void> salvar() async {
+            final cidadeRaw = cidadeC.text.trim();
+            if (!_cidadeAnuncioValida(cidadeRaw)) {
+              _alertaCidadeInvalida(context);
+              return;
+            }
+            final upd = <String, dynamic>{
+              'titulo': tituloC.text.trim(),
+              'telefone': telefoneC.text.trim(),
+              'cidade': cidadeRaw,
+              'cidade_normalizada': _normalizarCidade(cidadeRaw),
+            };
+            if (emailC.text.trim().isNotEmpty) {
+              upd['email'] = emailC.text.trim();
+            }
+            if (imagemBytes != null) {
+              upd['imagem_url'] =
+                  await _uploadImagemUtilidade(imagemBytes!);
+            } else if (removerImagem) {
+              upd['imagem_url'] = '';
+            }
+            _aplicarFinanceiro(upd, valorC, modalidade, dtInicio, dtFim);
+            await FirebaseFirestore.instance
+                .collection('telefones_premium')
+                .doc(id)
+                .update(upd);
+            await _sincronizarReceitaUtilidade(
+              colecaoFirestore: 'telefones_premium',
+              anuncioDocId: id,
+              valorC: valorC,
+              modalidade: modalidade,
+              dtInicio: dtInicio,
+              dtFim: dtFim,
+              tipoReceita: 'Premium',
+              titulo: tituloC.text,
+              pagador: dados['nome_dono']?.toString() ?? '',
+            );
+            if (context.mounted) {
+              Navigator.pop(context);
+              ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+                content: Text('Premium atualizado!'),
+                backgroundColor: Colors.green,
+              ));
+            }
+          }
+
+          return _dialogElegante(
+            header: _buildDialogHeader(
+              icone: Icons.workspace_premium_rounded,
+              titulo: 'Editar Premium',
+              subtitulo: 'Atualize os dados do número premium.',
             ),
-          ),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(context), child: const Text("Cancelar")),
-            ElevatedButton(
-              onPressed: () async {
-                final cidadeRaw = cidadeC.text.trim();
-                if (!_cidadeAnuncioValida(cidadeRaw)) {
-                  _alertaCidadeInvalida(context);
-                  return;
-                }
-                final upd = <String, dynamic>{
-                  'titulo': tituloC.text.trim(),
-                  'telefone': telefoneC.text.trim(),
-                  'cidade': cidadeRaw,
-                  'cidade_normalizada': _normalizarCidade(cidadeRaw),
-                };
-                if (emailC.text.trim().isNotEmpty) upd['email'] = emailC.text.trim();
-                if (imagemBytes != null) {
-                  upd['imagem_url'] = await _uploadImagemUtilidade(imagemBytes!);
-                } else if (removerImagem) {
-                  upd['imagem_url'] = '';
-                }
-                _aplicarFinanceiro(upd, valorC, modalidade, dtInicio, dtFim);
-                await FirebaseFirestore.instance.collection('telefones_premium').doc(id).update(upd);
-                await _registrarReceitaSeValor(valorC, modalidade, dtInicio, dtFim, 'Premium', tituloC.text, dados['nome_dono'] ?? '');
-                if (context.mounted) { Navigator.pop(context); ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Premium atualizado!'), backgroundColor: Colors.green)); }
-              },
-              style: ElevatedButton.styleFrom(backgroundColor: diPertinLaranja, foregroundColor: Colors.white),
-              child: const Text("Salvar"),
+            rodape: _buildDialogRodape(
+              onCancelar: () => Navigator.pop(context),
+              onAcao: salvar,
+              labelAcao: 'Salvar alterações',
+              iconeAcao: Icons.save_rounded,
             ),
-          ],
-        );
+            corpo: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                TextField(controller: tituloC, decoration: const InputDecoration(labelText: "Título", border: OutlineInputBorder())),
+                const SizedBox(height: 12),
+                TextField(controller: telefoneC, decoration: const InputDecoration(labelText: "Telefone / WhatsApp", border: OutlineInputBorder())),
+                const SizedBox(height: 12),
+                _campoCidadeAnuncio(
+                  controller: cidadeC,
+                  onChanged: () => setDlg(() {}),
+                ),
+                const SizedBox(height: 12),
+                TextField(controller: emailC, keyboardType: TextInputType.emailAddress, decoration: const InputDecoration(labelText: "E-mail", prefixIcon: Icon(Icons.email_outlined), border: OutlineInputBorder())),
+                const SizedBox(height: 12),
+                _buildCampoFotoUtilidade(
+                  imagemBytes: imagemBytes,
+                  imagemUrlAtual: removerImagem ? null : imagemUrlAtual,
+                  onEscolher: escolherFoto,
+                  onRemover: () => setDlg(() {
+                    imagemBytes = null;
+                    imagemUrlAtual = null;
+                    removerImagem = true;
+                  }),
+                ),
+                const Divider(height: 24),
+                _buildSecaoFinanceira(
+                  valorC: valorC,
+                  modalidade: modalidade,
+                  dtInicio: dtInicio,
+                  dtFim: dtFim,
+                  onModalidade: (v) => setDlg(() => modalidade = v),
+                  onInicio: (d) => setDlg(() => dtInicio = d),
+                  onFim: (d) => setDlg(() => dtFim = d),
+                  onValorChanged: () => setDlg(() {}),
+                ),
+              ],
+            ),
+          );
         },
       ),
     );
@@ -849,78 +1307,112 @@ class _UtilidadesScreenState extends State<UtilidadesScreen> {
             }
           }
 
-          return AlertDialog(
-          title: Text("Editar Evento", style: TextStyle(color: diPertinRoxo, fontWeight: FontWeight.bold)),
-          content: SizedBox(
-            width: 500,
-            child: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  TextField(controller: tituloC, decoration: const InputDecoration(labelText: "Título do Evento", border: OutlineInputBorder())),
-                  const SizedBox(height: 12),
-                  TextField(controller: localC, decoration: const InputDecoration(labelText: "Local", border: OutlineInputBorder())),
-                  const SizedBox(height: 12),
-                  CampoCidadeBrasilField(controller: cidadeC, decoration: const InputDecoration(labelText: "Cidade (deixe vazio para todo o Brasil)", hintText: "Digite e selecione da lista (ex.: Toledo — PR)", helperText: "Selecione pela lista para salvar com UF.", border: OutlineInputBorder())),
-                  const SizedBox(height: 12),
-                  TextField(controller: dataEventoC, decoration: const InputDecoration(labelText: "Data do Evento (Ex: 25/Dez às 20h)", border: OutlineInputBorder())),
-                  const SizedBox(height: 12),
-                  TextField(controller: descC, maxLines: 3, decoration: const InputDecoration(labelText: "Descrição Completa", border: OutlineInputBorder())),
-                  const SizedBox(height: 12),
-                  TextField(controller: linkC, decoration: const InputDecoration(labelText: "Link do Ingresso (Opcional)", border: OutlineInputBorder())),
-                  const SizedBox(height: 12),
-                  TextField(controller: emailC, keyboardType: TextInputType.emailAddress, decoration: const InputDecoration(labelText: "E-mail", prefixIcon: Icon(Icons.email_outlined), border: OutlineInputBorder())),
-                  const SizedBox(height: 12),
-                  _buildCampoFotoUtilidade(
-                    imagemBytes: imagemBytes,
-                    imagemUrlAtual: removerImagem ? null : imagemUrlAtual,
-                    onEscolher: escolherFoto,
-                    onRemover: () => setDlg(() {
-                      imagemBytes = null;
-                      imagemUrlAtual = null;
-                      removerImagem = true;
-                    }),
-                  ),
-                  const Divider(height: 24),
-                  _buildSecaoFinanceira(valorC: valorC, modalidade: modalidade, dtInicio: dtInicio, dtFim: dtFim, onModalidade: (v) => setDlg(() => modalidade = v), onInicio: (d) => setDlg(() => dtInicio = d), onFim: (d) => setDlg(() => dtFim = d)),
-                ],
-              ),
+          Future<void> salvar() async {
+            final cidadeRaw = cidadeC.text.trim();
+            if (!_cidadeAnuncioValida(cidadeRaw)) {
+              _alertaCidadeInvalida(context);
+              return;
+            }
+            final upd = <String, dynamic>{
+              'titulo': tituloC.text.trim(),
+              'local': localC.text.trim(),
+              'cidade': cidadeRaw,
+              'cidade_normalizada': _normalizarCidade(cidadeRaw),
+              'data_evento': dataEventoC.text.trim(),
+              'descricao': descC.text.trim(),
+              'link_ingresso': linkC.text.trim(),
+            };
+            if (emailC.text.trim().isNotEmpty) {
+              upd['email'] = emailC.text.trim();
+            }
+            if (imagemBytes != null) {
+              upd['imagem_url'] =
+                  await _uploadImagemUtilidade(imagemBytes!);
+            } else if (removerImagem) {
+              upd['imagem_url'] = '';
+            }
+            _aplicarFinanceiro(upd, valorC, modalidade, dtInicio, dtFim);
+            await FirebaseFirestore.instance
+                .collection('eventos')
+                .doc(id)
+                .update(upd);
+            await _sincronizarReceitaUtilidade(
+              colecaoFirestore: 'eventos',
+              anuncioDocId: id,
+              valorC: valorC,
+              modalidade: modalidade,
+              dtInicio: dtInicio,
+              dtFim: dtFim,
+              tipoReceita: 'Eventos',
+              titulo: tituloC.text,
+              pagador: dados['nome_dono']?.toString() ?? '',
+            );
+            if (context.mounted) {
+              Navigator.pop(context);
+              ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+                content: Text('Evento atualizado!'),
+                backgroundColor: Colors.green,
+              ));
+            }
+          }
+
+          return _dialogElegante(
+            header: _buildDialogHeader(
+              icone: Icons.celebration_rounded,
+              titulo: 'Editar Evento',
+              subtitulo: 'Atualize os dados do evento publicado.',
             ),
-          ),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(context), child: const Text("Cancelar")),
-            ElevatedButton(
-              onPressed: () async {
-                final cidadeRaw = cidadeC.text.trim();
-                if (!_cidadeAnuncioValida(cidadeRaw)) {
-                  _alertaCidadeInvalida(context);
-                  return;
-                }
-                final upd = <String, dynamic>{
-                  'titulo': tituloC.text.trim(),
-                  'local': localC.text.trim(),
-                  'cidade': cidadeRaw,
-                  'cidade_normalizada': _normalizarCidade(cidadeRaw),
-                  'data_evento': dataEventoC.text.trim(),
-                  'descricao': descC.text.trim(),
-                  'link_ingresso': linkC.text.trim(),
-                };
-                if (emailC.text.trim().isNotEmpty) upd['email'] = emailC.text.trim();
-                if (imagemBytes != null) {
-                  upd['imagem_url'] = await _uploadImagemUtilidade(imagemBytes!);
-                } else if (removerImagem) {
-                  upd['imagem_url'] = '';
-                }
-                _aplicarFinanceiro(upd, valorC, modalidade, dtInicio, dtFim);
-                await FirebaseFirestore.instance.collection('eventos').doc(id).update(upd);
-                await _registrarReceitaSeValor(valorC, modalidade, dtInicio, dtFim, 'Eventos', tituloC.text, dados['nome_dono'] ?? '');
-                if (context.mounted) { Navigator.pop(context); ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Evento atualizado!'), backgroundColor: Colors.green)); }
-              },
-              style: ElevatedButton.styleFrom(backgroundColor: diPertinLaranja, foregroundColor: Colors.white),
-              child: const Text("Salvar"),
+            rodape: _buildDialogRodape(
+              onCancelar: () => Navigator.pop(context),
+              onAcao: salvar,
+              labelAcao: 'Salvar alterações',
+              iconeAcao: Icons.save_rounded,
             ),
-          ],
-        );
+            corpo: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                TextField(controller: tituloC, decoration: const InputDecoration(labelText: "Título do Evento", border: OutlineInputBorder())),
+                const SizedBox(height: 12),
+                TextField(controller: localC, decoration: const InputDecoration(labelText: "Local", border: OutlineInputBorder())),
+                const SizedBox(height: 12),
+                _campoCidadeAnuncio(
+                  controller: cidadeC,
+                  onChanged: () => setDlg(() {}),
+                ),
+                const SizedBox(height: 12),
+                TextField(controller: dataEventoC, decoration: const InputDecoration(labelText: "Data do Evento (Ex: 25/Dez às 20h)", border: OutlineInputBorder())),
+                const SizedBox(height: 12),
+                TextField(controller: descC, maxLines: 3, decoration: const InputDecoration(labelText: "Descrição Completa", border: OutlineInputBorder())),
+                const SizedBox(height: 12),
+                TextField(controller: linkC, decoration: const InputDecoration(labelText: "Link do Ingresso (Opcional)", border: OutlineInputBorder())),
+                const SizedBox(height: 12),
+                TextField(controller: emailC, keyboardType: TextInputType.emailAddress, decoration: const InputDecoration(labelText: "E-mail", prefixIcon: Icon(Icons.email_outlined), border: OutlineInputBorder())),
+                const SizedBox(height: 12),
+                _buildCampoFotoUtilidade(
+                  imagemBytes: imagemBytes,
+                  imagemUrlAtual: removerImagem ? null : imagemUrlAtual,
+                  onEscolher: escolherFoto,
+                  onRemover: () => setDlg(() {
+                    imagemBytes = null;
+                    imagemUrlAtual = null;
+                    removerImagem = true;
+                  }),
+                ),
+                const Divider(height: 24),
+                _buildSecaoFinanceira(
+                  valorC: valorC,
+                  modalidade: modalidade,
+                  dtInicio: dtInicio,
+                  dtFim: dtFim,
+                  onModalidade: (v) => setDlg(() => modalidade = v),
+                  onInicio: (d) => setDlg(() => dtInicio = d),
+                  onFim: (d) => setDlg(() => dtFim = d),
+                  onValorChanged: () => setDlg(() {}),
+                ),
+              ],
+            ),
+          );
         },
       ),
     );
@@ -956,81 +1448,115 @@ class _UtilidadesScreenState extends State<UtilidadesScreen> {
             }
           }
 
-          return AlertDialog(
-          title: Text("Editar Achado", style: TextStyle(color: diPertinRoxo, fontWeight: FontWeight.bold)),
-          content: SizedBox(
-            width: 500,
-            child: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  TextField(controller: tituloC, decoration: const InputDecoration(labelText: "Título", border: OutlineInputBorder())),
-                  const SizedBox(height: 12),
-                  Row(children: [
-                    Expanded(child: RadioListTile(title: const Text("Perdido"), value: true, groupValue: isPerdido, onChanged: (v) => setDlg(() => isPerdido = v as bool))),
-                    Expanded(child: RadioListTile(title: const Text("Achado"), value: false, groupValue: isPerdido, onChanged: (v) => setDlg(() => isPerdido = v as bool))),
-                  ]),
-                  const SizedBox(height: 12),
-                  TextField(controller: localC, decoration: const InputDecoration(labelText: "Local", border: OutlineInputBorder())),
-                  const SizedBox(height: 12),
-                  CampoCidadeBrasilField(controller: cidadeC, decoration: const InputDecoration(labelText: "Cidade (deixe vazio para todo o Brasil)", hintText: "Digite e selecione da lista (ex.: Toledo — PR)", helperText: "Selecione pela lista para salvar com UF.", border: OutlineInputBorder())),
-                  const SizedBox(height: 12),
-                  TextField(controller: descC, maxLines: 3, decoration: const InputDecoration(labelText: "Descrição", border: OutlineInputBorder())),
-                  const SizedBox(height: 12),
-                  TextField(controller: contatoC, decoration: const InputDecoration(labelText: "Telefone / Contato", border: OutlineInputBorder())),
-                  const SizedBox(height: 12),
-                  TextField(controller: emailC, keyboardType: TextInputType.emailAddress, decoration: const InputDecoration(labelText: "E-mail", prefixIcon: Icon(Icons.email_outlined), border: OutlineInputBorder())),
-                  const SizedBox(height: 12),
-                  _buildCampoFotoUtilidade(
-                    imagemBytes: imagemBytes,
-                    imagemUrlAtual: removerImagem ? null : imagemUrlAtual,
-                    onEscolher: escolherFoto,
-                    onRemover: () => setDlg(() {
-                      imagemBytes = null;
-                      imagemUrlAtual = null;
-                      removerImagem = true;
-                    }),
-                  ),
-                  const Divider(height: 24),
-                  _buildSecaoFinanceira(valorC: valorC, modalidade: modalidade, dtInicio: dtInicio, dtFim: dtFim, onModalidade: (v) => setDlg(() => modalidade = v), onInicio: (d) => setDlg(() => dtInicio = d), onFim: (d) => setDlg(() => dtFim = d)),
-                ],
-              ),
+          Future<void> salvar() async {
+            final cidadeRaw = cidadeC.text.trim();
+            if (!_cidadeAnuncioValida(cidadeRaw)) {
+              _alertaCidadeInvalida(context);
+              return;
+            }
+            final upd = <String, dynamic>{
+              'titulo': tituloC.text.trim(),
+              'tipo': isPerdido ? 'perdido' : 'encontrado',
+              'local': localC.text.trim(),
+              'cidade': cidadeRaw,
+              'cidade_normalizada': _normalizarCidade(cidadeRaw),
+              'descricao': descC.text.trim(),
+              'contato': contatoC.text.trim(),
+            };
+            if (emailC.text.trim().isNotEmpty) {
+              upd['email'] = emailC.text.trim();
+            }
+            if (imagemBytes != null) {
+              upd['imagem_url'] =
+                  await _uploadImagemUtilidade(imagemBytes!);
+            } else if (removerImagem) {
+              upd['imagem_url'] = '';
+            }
+            _aplicarFinanceiro(upd, valorC, modalidade, dtInicio, dtFim);
+            await FirebaseFirestore.instance
+                .collection('achados')
+                .doc(id)
+                .update(upd);
+            await _sincronizarReceitaUtilidade(
+              colecaoFirestore: 'achados',
+              anuncioDocId: id,
+              valorC: valorC,
+              modalidade: modalidade,
+              dtInicio: dtInicio,
+              dtFim: dtFim,
+              tipoReceita: 'Achados',
+              titulo: tituloC.text,
+              pagador: dados['nome_dono']?.toString() ?? '',
+            );
+            if (context.mounted) {
+              Navigator.pop(context);
+              ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+                content: Text('Achado atualizado!'),
+                backgroundColor: Colors.green,
+              ));
+            }
+          }
+
+          return _dialogElegante(
+            header: _buildDialogHeader(
+              icone: Icons.search_rounded,
+              titulo: 'Editar Achado',
+              subtitulo: 'Atualize os dados do item achado/perdido.',
             ),
-          ),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(context), child: const Text("Cancelar")),
-            ElevatedButton(
-              onPressed: () async {
-                final cidadeRaw = cidadeC.text.trim();
-                if (!_cidadeAnuncioValida(cidadeRaw)) {
-                  _alertaCidadeInvalida(context);
-                  return;
-                }
-                final upd = <String, dynamic>{
-                  'titulo': tituloC.text.trim(),
-                  'tipo': isPerdido ? 'perdido' : 'encontrado',
-                  'local': localC.text.trim(),
-                  'cidade': cidadeRaw,
-                  'cidade_normalizada': _normalizarCidade(cidadeRaw),
-                  'descricao': descC.text.trim(),
-                  'contato': contatoC.text.trim(),
-                };
-                if (emailC.text.trim().isNotEmpty) upd['email'] = emailC.text.trim();
-                if (imagemBytes != null) {
-                  upd['imagem_url'] = await _uploadImagemUtilidade(imagemBytes!);
-                } else if (removerImagem) {
-                  upd['imagem_url'] = '';
-                }
-                _aplicarFinanceiro(upd, valorC, modalidade, dtInicio, dtFim);
-                await FirebaseFirestore.instance.collection('achados').doc(id).update(upd);
-                await _registrarReceitaSeValor(valorC, modalidade, dtInicio, dtFim, 'Achados', tituloC.text, dados['nome_dono'] ?? '');
-                if (context.mounted) { Navigator.pop(context); ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Achado atualizado!'), backgroundColor: Colors.green)); }
-              },
-              style: ElevatedButton.styleFrom(backgroundColor: diPertinLaranja, foregroundColor: Colors.white),
-              child: const Text("Salvar"),
+            rodape: _buildDialogRodape(
+              onCancelar: () => Navigator.pop(context),
+              onAcao: salvar,
+              labelAcao: 'Salvar alterações',
+              iconeAcao: Icons.save_rounded,
             ),
-          ],
-        );
+            corpo: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                TextField(controller: tituloC, decoration: const InputDecoration(labelText: "Título", border: OutlineInputBorder())),
+                const SizedBox(height: 12),
+                Row(children: [
+                  Expanded(child: RadioListTile(title: const Text("Perdido"), value: true, groupValue: isPerdido, onChanged: (v) => setDlg(() => isPerdido = v as bool))),
+                  Expanded(child: RadioListTile(title: const Text("Achado"), value: false, groupValue: isPerdido, onChanged: (v) => setDlg(() => isPerdido = v as bool))),
+                ]),
+                const SizedBox(height: 12),
+                TextField(controller: localC, decoration: const InputDecoration(labelText: "Local", border: OutlineInputBorder())),
+                const SizedBox(height: 12),
+                _campoCidadeAnuncio(
+                  controller: cidadeC,
+                  onChanged: () => setDlg(() {}),
+                ),
+                const SizedBox(height: 12),
+                TextField(controller: descC, maxLines: 3, decoration: const InputDecoration(labelText: "Descrição", border: OutlineInputBorder())),
+                const SizedBox(height: 12),
+                TextField(controller: contatoC, decoration: const InputDecoration(labelText: "Telefone / Contato", border: OutlineInputBorder())),
+                const SizedBox(height: 12),
+                TextField(controller: emailC, keyboardType: TextInputType.emailAddress, decoration: const InputDecoration(labelText: "E-mail", prefixIcon: Icon(Icons.email_outlined), border: OutlineInputBorder())),
+                const SizedBox(height: 12),
+                _buildCampoFotoUtilidade(
+                  imagemBytes: imagemBytes,
+                  imagemUrlAtual: removerImagem ? null : imagemUrlAtual,
+                  onEscolher: escolherFoto,
+                  onRemover: () => setDlg(() {
+                    imagemBytes = null;
+                    imagemUrlAtual = null;
+                    removerImagem = true;
+                  }),
+                ),
+                const Divider(height: 24),
+                _buildSecaoFinanceira(
+                  valorC: valorC,
+                  modalidade: modalidade,
+                  dtInicio: dtInicio,
+                  dtFim: dtFim,
+                  onModalidade: (v) => setDlg(() => modalidade = v),
+                  onInicio: (d) => setDlg(() => dtInicio = d),
+                  onFim: (d) => setDlg(() => dtFim = d),
+                  onValorChanged: () => setDlg(() {}),
+                ),
+              ],
+            ),
+          );
         },
       ),
     );
@@ -1103,8 +1629,7 @@ class _UtilidadesScreenState extends State<UtilidadesScreen> {
               try {
                 double valorCobrado =
                     double.tryParse(valorC.text.replaceAll(',', '.')) ?? 0.0;
-                int qtdDias = dataFim.difference(dataInicio).inDays;
-                if (qtdDias <= 0) qtdDias = 1;
+                final qtdDias = _diasContratados(dataInicio, dataFim);
 
                 String urlImagem = '';
                 if (imagemBytes != null) {
@@ -1128,32 +1653,18 @@ class _UtilidadesScreenState extends State<UtilidadesScreen> {
                   dados['nome_dono'] = donoC.text.trim();
                   dados['gera_receita'] = true;
                   dados['modalidade_valor'] = modalidadeValor;
-
-                  double valorTotalGerado;
+                  final valorTotalGerado = _valorTotalDoPeriodo(
+                    valorUnitario: valorCobrado,
+                    modalidade: modalidadeValor,
+                    diasContratados: qtdDias,
+                  );
                   if (modalidadeValor == 'mensal') {
                     dados['valor_mensal'] = valorCobrado;
-                    final meses = (qtdDias / 30).ceil().clamp(1, 9999);
-                    valorTotalGerado = valorCobrado * meses;
                   } else {
                     dados['valor_diario'] = valorCobrado;
-                    valorTotalGerado = valorCobrado * qtdDias;
                   }
                   dados['valor_total'] = valorTotalGerado;
-
-                  await FirebaseFirestore.instance
-                      .collection('receitas_app')
-                      .add({
-                        'tipo_receita': tipoSelecionado,
-                        'titulo_referencia': tituloC.text,
-                        'nome_pagador': donoC.text.trim(),
-                        'valor_total': valorTotalGerado,
-                        'valor_unitario': valorCobrado,
-                        'modalidade_valor': modalidadeValor,
-                        'data_inicio': Timestamp.fromDate(dataInicio),
-                        'data_fim': Timestamp.fromDate(dataFim),
-                        'qtd_dias': qtdDias,
-                        'data_registro': FieldValue.serverTimestamp(),
-                      });
+                  dados['qtd_dias_contratados'] = qtdDias;
                 }
 
                 // 3. Molda os dados de acordo com a categoria (Igual estava antes)
@@ -1163,6 +1674,8 @@ class _UtilidadesScreenState extends State<UtilidadesScreen> {
 
                 final cidadeRaw = cidadeC.text.trim();
                 final cidadeNorm = _normalizarCidade(cidadeRaw);
+
+                DocumentReference<Map<String, dynamic>>? refAnuncio;
 
                 if (tipoSelecionado == 'Vagas') {
                   dados.addAll({
@@ -1177,7 +1690,7 @@ class _UtilidadesScreenState extends State<UtilidadesScreen> {
                       DateTime.now().add(const Duration(days: 7)),
                     ),
                   });
-                  await FirebaseFirestore.instance
+                  refAnuncio = await FirebaseFirestore.instance
                       .collection('vagas')
                       .add(dados);
                 } else if (tipoSelecionado == 'Eventos') {
@@ -1197,7 +1710,7 @@ class _UtilidadesScreenState extends State<UtilidadesScreen> {
                   if (dados['gera_receita'] == null) {
                     dados['gera_receita'] = false;
                   }
-                  await FirebaseFirestore.instance
+                  refAnuncio = await FirebaseFirestore.instance
                       .collection('eventos')
                       .add(dados);
                 } else if (tipoSelecionado == 'Achados') {
@@ -1215,7 +1728,7 @@ class _UtilidadesScreenState extends State<UtilidadesScreen> {
                       DateTime.now().add(const Duration(days: 3)),
                     ),
                   });
-                  await FirebaseFirestore.instance
+                  refAnuncio = await FirebaseFirestore.instance
                       .collection('achados')
                       .add(dados);
                 } else if (tipoSelecionado == 'Premium') {
@@ -1228,7 +1741,7 @@ class _UtilidadesScreenState extends State<UtilidadesScreen> {
                     'tipo_contato': 'whatsapp',
                   });
                   dados['data_vencimento'] ??= Timestamp.fromDate(dataFim);
-                  await FirebaseFirestore.instance
+                  refAnuncio = await FirebaseFirestore.instance
                       .collection('telefones_premium')
                       .add(dados);
                 } else if (tipoSelecionado == 'Destaques') {
@@ -1240,9 +1753,23 @@ class _UtilidadesScreenState extends State<UtilidadesScreen> {
                     'telefone': contatoC.text,
                     'imagem_url': urlImagem,
                   });
-                  await FirebaseFirestore.instance
+                  refAnuncio = await FirebaseFirestore.instance
                       .collection('servicos_destaque')
                       .add(dados);
+                }
+
+                if (valorCobrado > 0 && refAnuncio != null) {
+                  await _sincronizarReceitaUtilidade(
+                    colecaoFirestore: refAnuncio.parent.id,
+                    anuncioDocId: refAnuncio.id,
+                    valorC: valorC,
+                    modalidade: modalidadeValor,
+                    dtInicio: dataInicio,
+                    dtFim: dataFim,
+                    tipoReceita: tipoSelecionado,
+                    titulo: tituloC.text,
+                    pagador: donoC.text.trim(),
+                  );
                 }
 
                 if (context.mounted) {
@@ -1268,18 +1795,54 @@ class _UtilidadesScreenState extends State<UtilidadesScreen> {
               }
             }
 
-            return AlertDialog(
-              title: Text(
-                "Nova Publicação",
-                style: TextStyle(
-                  color: diPertinRoxo,
-                  fontWeight: FontWeight.bold,
-                ),
+            String subtituloCategoria() {
+              switch (tipoSelecionado) {
+                case 'Vagas':
+                  return 'Publique uma vaga de emprego.';
+                case 'Eventos':
+                  return 'Divulgue um evento para a cidade.';
+                case 'Achados':
+                  return 'Ajude alguém a encontrar o que perdeu.';
+                case 'Premium':
+                  return 'Anuncie um número premium em destaque.';
+                case 'Destaques':
+                  return 'Destaque um serviço profissional.';
+                default:
+                  return 'Crie uma nova publicação no app.';
+              }
+            }
+
+            IconData iconeCategoria() {
+              switch (tipoSelecionado) {
+                case 'Vagas':
+                  return Icons.work_outline_rounded;
+                case 'Eventos':
+                  return Icons.celebration_rounded;
+                case 'Achados':
+                  return Icons.search_rounded;
+                case 'Premium':
+                  return Icons.workspace_premium_rounded;
+                case 'Destaques':
+                  return Icons.star_rounded;
+                default:
+                  return Icons.campaign_rounded;
+              }
+            }
+
+            return _dialogElegante(
+              header: _buildDialogHeader(
+                icone: iconeCategoria(),
+                titulo: 'Nova Publicação',
+                subtitulo: subtituloCategoria(),
               ),
-              content: SizedBox(
-                width: 500,
-                child: SingleChildScrollView(
-                  child: Column(
+              rodape: _buildDialogRodape(
+                onCancelar: () => Navigator.pop(context),
+                onAcao: salvarPost,
+                labelAcao: 'Publicar Agora',
+                iconeAcao: Icons.send_rounded,
+                isLoading: isLoading,
+              ),
+              corpo: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       // Seletor de Categoria
@@ -1369,20 +1932,14 @@ class _UtilidadesScreenState extends State<UtilidadesScreen> {
 
                       if ([
                         'Vagas',
+                        'Eventos',
                         'Achados',
                         'Premium',
                         'Destaques',
                       ].contains(tipoSelecionado)) ...[
-                        CampoCidadeBrasilField(
+                        _campoCidadeAnuncio(
                           controller: cidadeC,
-                          decoration: const InputDecoration(
-                            labelText: "Cidade (deixe vazio para todo o Brasil)",
-                            hintText:
-                                "Digite e selecione da lista (ex.: Toledo — PR)",
-                            helperText:
-                                "Selecione pela lista para salvar com UF.",
-                            border: OutlineInputBorder(),
-                          ),
+                          onChanged: () => setState(() {}),
                         ),
                         const SizedBox(height: 10),
                       ],
@@ -1469,6 +2026,7 @@ class _UtilidadesScreenState extends State<UtilidadesScreen> {
                           Expanded(
                             child: TextField(
                               controller: valorC,
+                              onChanged: (_) => setState(() {}),
                               keyboardType: TextInputType.number,
                               decoration: InputDecoration(
                                 labelText: modalidadeValor == 'diario'
@@ -1537,15 +2095,15 @@ class _UtilidadesScreenState extends State<UtilidadesScreen> {
                       ),
                       Builder(
                         builder: (_) {
-                          final dias = dataFim.difference(dataInicio).inDays.clamp(1, 99999);
-                          final val = double.tryParse(valorC.text.replaceAll(',', '.')) ?? 0;
-                          double total;
-                          if (modalidadeValor == 'mensal') {
-                            final meses = (dias / 30).ceil().clamp(1, 9999);
-                            total = val * meses;
-                          } else {
-                            total = val * dias;
-                          }
+                          final dias =
+                              _diasContratados(dataInicio, dataFim);
+                          final val =
+                              double.tryParse(valorC.text.replaceAll(',', '.')) ?? 0;
+                          final total = _valorTotalDoPeriodo(
+                            valorUnitario: val,
+                            modalidade: modalidadeValor,
+                            diasContratados: dias,
+                          );
                           if (val <= 0) return const SizedBox(height: 15);
                           return Padding(
                             padding: const EdgeInsets.only(top: 8),
@@ -1559,8 +2117,8 @@ class _UtilidadesScreenState extends State<UtilidadesScreen> {
                               ),
                               child: Text(
                                 modalidadeValor == 'mensal'
-                                    ? "$dias dias (${(dias / 30).ceil()} mês(es)) × R\$ ${val.toStringAsFixed(2)}/mês = R\$ ${total.toStringAsFixed(2)}"
-                                    : "$dias dias × R\$ ${val.toStringAsFixed(2)}/dia = R\$ ${total.toStringAsFixed(2)}",
+                                    ? '$dias dias (${(dias / 30).ceil()} mês(es)) × ${_fmtBrl(val)}/mês = ${_fmtBrl(total)}'
+                                    : '$dias dias × ${_fmtBrl(val)}/dia = ${_fmtBrl(total)}',
                                 style: TextStyle(
                                   color: Colors.green.shade800,
                                   fontWeight: FontWeight.w700,
@@ -1585,24 +2143,6 @@ class _UtilidadesScreenState extends State<UtilidadesScreen> {
                       ),
                     ],
                   ),
-                ),
-              ),
-              actions: [
-                TextButton(
-                  onPressed: () => Navigator.pop(context),
-                  child: const Text("Cancelar"),
-                ),
-                ElevatedButton(
-                  onPressed: isLoading ? null : salvarPost,
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: diPertinLaranja,
-                    foregroundColor: Colors.white,
-                  ),
-                  child: isLoading
-                      ? const CircularProgressIndicator(color: Colors.white)
-                      : const Text("Publicar Agora"),
-                ),
-              ],
             );
           },
         );
@@ -1822,29 +2362,19 @@ class _UtilidadesScreenState extends State<UtilidadesScreen> {
       child: Scaffold(
         backgroundColor: Colors.grey[100],
 
-        // A MÁGICA ENTRA AQUI! O BOTÃO FLUTUANTE DE CRIAR POST + SUPORTE
-        floatingActionButton: Column(
-          mainAxisAlignment: MainAxisAlignment.end,
-          crossAxisAlignment: CrossAxisAlignment.end,
-          children: [
-            // NOSSO BOTÃO DE SUPORTE NO TOPO
-            const BotaoSuporteFlutuante(),
-            const SizedBox(height: 15), // Espaçamento entre os botões
-            // O BOTÃO DE NOVO ANÚNCIO (Que você já tinha)
-            FloatingActionButton.extended(
-              heroTag: 'btn_utilidades', // Evita erro de animação duplicada
-              onPressed: _mostrarFormularioNovoPost,
-              backgroundColor: diPertinLaranja,
-              icon: const Icon(Icons.add, color: Colors.white),
-              label: const Text(
-                "Novo Anúncio",
-                style: TextStyle(
-                  color: Colors.white,
-                  fontWeight: FontWeight.bold,
-                ),
-              ),
+        // Novo anúncio (FAB)
+        floatingActionButton: FloatingActionButton.extended(
+          heroTag: 'btn_utilidades', // Evita erro de animação duplicada
+          onPressed: _mostrarFormularioNovoPost,
+          backgroundColor: diPertinLaranja,
+          icon: const Icon(Icons.add, color: Colors.white),
+          label: const Text(
+            "Novo Anúncio",
+            style: TextStyle(
+              color: Colors.white,
+              fontWeight: FontWeight.bold,
             ),
-          ],
+          ),
         ),
 
         body: Column(

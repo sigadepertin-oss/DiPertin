@@ -188,7 +188,7 @@ class _SobreScreenState extends State<SobreScreen> {
       return _info!.version;
     }
     if (_erro != null) {
-      return '1.0.0';
+      return '1.1.0';
     }
     return '…';
   }
@@ -229,8 +229,6 @@ class _SobreScreenState extends State<SobreScreen> {
         fontSize: 16,
         fontWeight: FontWeight.w700,
         color: corValor,
-        decoration: onTap != null ? TextDecoration.underline : null,
-        decorationColor: corValor.withValues(alpha: 0.35),
       ),
     );
 

@@ -1,4 +1,64 @@
+import 'package:flutter/material.dart';
+
+import '../app_navigator_key.dart';
+import '../screens/cliente/cliente_encomenda_detalhe_screen.dart';
+import '../screens/lojista/lojista_encomenda_detalhe_screen.dart';
 import 'fcm_notification_eventos.dart';
+
+/// Abre a tela certa a partir do payload FCM (push, cold start ou notificação local).
+/// Encomendas usam [MaterialPageRoute] com `encomenda_id` / `loja_id` no payload.
+void navegarPorPayloadFcm({
+  NavigatorState? navigator,
+  bool pushReplacement = false,
+  required Map<String, dynamic> data,
+}) {
+  final nav = navigator ?? navigatorKey.currentState;
+  if (nav == null) return;
+
+  String ds(String k) => data[k]?.toString() ?? '';
+  final tipo = ds('tipoNotificacao').toLowerCase();
+  final encId = ds('encomenda_id').trim();
+  final lojaId = ds('loja_id').trim();
+
+  void applyRoute(Route<void> route) {
+    if (pushReplacement) {
+      nav.pushReplacement(route);
+    } else {
+      nav.push(route);
+    }
+  }
+
+  if (tipo.startsWith('encomenda_cliente_') && encId.isNotEmpty) {
+    applyRoute(
+      MaterialPageRoute<void>(
+        builder: (_) => ClienteEncomendaDetalheScreen(encomendaId: encId),
+        settings: const RouteSettings(name: '/cliente-encomenda'),
+      ),
+    );
+    return;
+  }
+  if (tipo.startsWith('encomenda_loja_') &&
+      encId.isNotEmpty &&
+      lojaId.isNotEmpty) {
+    applyRoute(
+      MaterialPageRoute<void>(
+        builder: (_) => LojistaEncomendaDetalheScreen(
+          encomendaId: encId,
+          uidLoja: lojaId,
+        ),
+        settings: const RouteSettings(name: '/loja-encomenda'),
+      ),
+    );
+    return;
+  }
+
+  final rota = rotaPorPayloadFcm(data);
+  if (pushReplacement) {
+    nav.pushReplacementNamed(rota);
+  } else {
+    nav.pushNamed(rota);
+  }
+}
 
 /// Rota nomeada alinhada ao payload FCM (`data.type`, `tipoNotificacao`, `segmento`).
 String rotaPorPayloadFcm(Map<String, dynamic> data) {
@@ -9,10 +69,18 @@ String rotaPorPayloadFcm(Map<String, dynamic> data) {
   if (tipo == FcmNotificationEventos.tipoNovaEntrega) {
     return '/entregador';
   }
-  // Cadastro de lojista aprovado/recusado → formulário do cadastro de loja.
+  // Cadastro de lojista APROVADO → painel do lojista (roteador decide
+  // entre dashboard operacional e formulário caso a conta esteja em
+  // transição). Antes o app levava o recém-aprovado direto para
+  // `LojistaFormScreen`, o que passava a sensação de "caiu no
+  // cadastro de novo". Fix 04/2026.
   if (tipo == 'lojista_cadastro_aprovado' ||
-      tipo == 'lojista_cadastro_recusado' ||
-      type == 'LOJISTA_CADASTRO_APROVADO' ||
+      type == 'LOJISTA_CADASTRO_APROVADO') {
+    return '/lojista-painel';
+  }
+  // Cadastro de lojista RECUSADO → formulário, para o lojista rever
+  // dados e reenviar.
+  if (tipo == 'lojista_cadastro_recusado' ||
       type == 'LOJISTA_CADASTRO_RECUSADO') {
     return '/lojista-cadastro';
   }
